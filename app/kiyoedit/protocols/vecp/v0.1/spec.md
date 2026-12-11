@@ -1,0 +1,74 @@
+# VECP 0.1
+
+VECP is the communication contract between editing clients, including future neural policies, and an editor runtime. This version defines a local JSON transport and a single-sequence timeline. Capabilities describe the runtime's supported action vocabulary. Model training, model architecture, and external editor bridges have independent lifecycles.
+
+## Transport
+
+Use UTF-8 JSON Lines. The reference executable reads one object per line from stdin, processes requests serially and flushes one response line per request. EOF closes the process and its in-memory session. Request lines are at most 8 MiB including the newline. The runtime returns a structured error and closes the session on oversized lines. Unknown fields and action types are invalid in version 0.1. Time, dimensions, stream indices and revisions use JSON integers. Protocol names, action types and IDs are case sensitive.
+
+```json
+{"protocol":"VECP","version":"0.1","request":{"type":"project.create","fps":{"numerator":30000,"denominator":1001}}}
+{"protocol":"VECP","version":"0.1","revision":0,"result":{}}
+```
+
+Every response carries the current `revision`, which is null before a project opens. Each response contains exactly one of `result` and `error`. Clients must check the response even when the process exits successfully. Request errors are reported per line.
+
+```json
+{"protocol":"VECP","version":"0.1","request":{"type":"actions.apply","expected_revision":0,"actions":[{"type":"timeline.split","clip":"missing","at":45,"right":"right"}]}}
+{"protocol":"VECP","version":"0.1","revision":0,"error":{"code":"not_found","message":"Unknown video clip missing","action_index":0}}
+```
+
+Error codes include `invalid_request`, `unsupported_version`, `no_project`, `project_exists`, `invalid_timebase`, `invalid_action`, `not_found`, `revision_conflict`, `empty_history`, `invalid_recording`, `media_error` and `render_failed`. Messages are human-readable and may change. `action_index` is zero-based when a batch action fails resolution or execution.
+
+## Project time and timeline
+
+- A project uses one immutable rational frame rate `numerator / denominator` between 1 and 240 FPS. The numerator is at most 1,000,000. Positions and intervals count frames from zero. Source and timeline ranges are half-open `[start, end)` and must have positive length. Default playback speed is 1×.
+- The media registry maps caller-supplied IDs to absolute file paths, the primary stream length in project frames, video and audio stream indices, and the audio offset in samples relative to the primary video stream. The reference importer probes real stream metadata and floors the primary duration to a whole number of project frames. It accepts local MP4/MOV-family, WAV, FLAC, MP3, Ogg and AAC demuxers with a primary stream duration. Attached cover art does not count as video. Import is read-only.
+- IDs contain 1–64 ASCII letters, digits, underscores or hyphens. Media IDs and clip IDs have separate namespaces. Clip IDs are unique across the two track types in the current state. The client can refer to IDs from observations within the same revision.
+- Video clips form an ordered, gapless track. A clip starts at the previous clip's end minus its incoming dissolve length. Each adjacent dissolve overlaps both clips by that length. Every clip retains at least one frame outside adjacent dissolves, and the first clip has no incoming dissolve. The last clip end determines export duration.
+- Audio placements use absolute sequence positions. They can overlap and are mixed with embedded clip audio. Video edits leave absolute audio placements at their specified positions. Output clips audio at the last video frame boundary and uses silence for gaps. Audio is stereo at 48 kHz. The adapter rounds absolute frame boundaries to the nearest sample, with ties rounded up.
+- Video duration and audio placement ends are limited to 1,000,000,000 frames. This is a representation limit. Render capacity depends on input count, platform and media.
+
+`timeline.inspect` returns `fps`, `timeline` (media registry, ordered video clips and audio placements), `video_spans` (computed timeline ranges by clip ID), and `duration_frames`. Video clip entries carry their source range, media ID, gain, saturation and incoming dissolve length. Audio clip entries carry their source range, media ID, placement and gain.
+
+## Requests
+
+| Request type | Fields besides `type` | Behavior |
+|---|---|---|
+| `capabilities` | None | Lists supported requests, actions, effects, transitions, limits and export format. Installation or codec failures surface when the backend runs. |
+| `project.create` | `fps` | Opens one empty project at revision 0 in a fresh session. |
+| `timeline.inspect` | None | Returns the current timeline observation. |
+| `actions.apply` | `expected_revision`, `actions` | Applies 1–256 actions as one transaction. |
+| `history.undo` | `expected_revision` | Moves to the previous edit state and records an undo event. |
+| `history.redo` | `expected_revision` | Restores an undone state and records a redo event. |
+| `history.events` | None | Returns a replayable `recording` with one event per successful state change. |
+| `history.replay` | `recording` | Replays a recording in a fresh session. The entire replay must succeed before the project opens. |
+| `export.video` | `expected_revision`, `path`, `width`, `height` | Exports the specified revision and returns the output path and frame count. Width and height must be even integers from 2 to 4096. |
+
+## Action registry
+
+An edit action uses `type` as its discriminator. `FrameRange` is an object with `start` and `end` fields.
+
+| Action type | Fields besides `type` | Behavior |
+|---|---|---|
+| `media.import` | `id`, `source: {path}` | Probes local media and registers it under a fresh media ID. |
+| `timeline.append` | `id`, `media`, `source: FrameRange` | Appends a video clip from a registered video asset. |
+| `timeline.split` | `clip`, `at`, `right` | Splits strictly inside the video clip at the clip-relative offset `at`. The left clip keeps its ID and incoming dissolve. The right clip has a fresh ID and a hard cut. Both inherit gain and saturation. |
+| `timeline.trim` | `clip`, `source: FrameRange` | Sets the source range within the original asset and recomputes downstream video placement. |
+| `timeline.merge` | `left`, `right` | Joins consecutive clips with contiguous source ranges, identical media, gain and saturation, and a hard cut between them. Retains the left ID. |
+| `transition.set` | `right`, `frames` | Sets the right clip's incoming dissolve. Zero restores a hard cut. A dissolve blends video and linearly fades the two clips' embedded audio. |
+| `effect.apply` | `clip`, `effect: {id, amount}` | Sets clip saturation when `id` is `color.saturation`. The finite amount is in [0, 3], where 0 is grayscale and 1 is neutral. |
+| `audio.add` | `id`, `media`, `source: FrameRange`, `at` | Places an audio-only asset on the audio track. `at` is an absolute sequence frame. |
+| `audio.mix` | `clip`, `gain` | Sets finite linear gain in [0, 4] on a clip with audio. Default gain is 1. The export adapter applies an output peak limiter. |
+
+## Transactions and recording
+
+The client reads the latest revision before an edit, undo, redo or export. Successful edit batches, undo and redo increment the revision exactly once. An observation, export or failed operation leaves the revision unchanged. A version or revision mismatch is rejected before probing media or rendering.
+
+The client can reference media and clips created earlier in the same batch. The adapter resolves imports into probed metadata, then the core applies edit actions in order to a private state and validates the timeline after each structural edit. Any failure discards the candidate and leaves undo, redo and recording unchanged. A new successful edit after undo clears the redo stack. Successful export writes no history event.
+
+A recording object has `protocol`, `version`, `fps` and an ordered `events` array. Events contain `revision` (starting at 1) and `change`. Changes have `type: "batch"` plus `actions`, `type: "undo"`, or `type: "redo"`. In recorded import actions, `source` contains the resolved `path`, `source_frames`, `video_stream`, `audio_stream` and `audio_offset_samples`. A missing stream is represented by null on serialization. Replay uses recorded metadata and revalidates actions without opening media files. The same valid recording produces the same timeline, undo/redo state and revision. The client can save the recording outside the process for later replay.
+
+## Local export
+
+This transport is meant for a local caller authorized to read the named source files and write into the chosen output directory. It exposes no network listener. The renderer calls FFmpeg directly, restricts input protocols to local files and restricts supported demuxers. Output uses H.264 video and AAC audio in MP4 with aspect-preserving scaling and padding. The runtime probes the encoded frame count and stream durations before publishing the file. It stages output in the destination directory and publishes only to a new path. Existing projects, media and output files are never replaced.
