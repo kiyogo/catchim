@@ -57,6 +57,28 @@ uv pip install --python ~/.venvs/kiyoedit/bin/python 'transformers==4.51.3' 'num
 
 The model loads the pinned Apache-2.0 checkpoint from Hugging Face on first use and caches it locally. Use `HF_HUB_OFFLINE=1` once the weights are cached. The encoder reads 112×112 frames at about four samples per second, supplies context around each candidate boundary, and stays frozen. RGB and audio at the project frame rate supply finer information. Evaluation and apply use the visual encoder recorded by the checkpoint. [DINOv2-small model card](https://huggingface.co/facebook/dinov2-small/tree/ed25f3a31f01632728cabb09d1542f84ab7b0056)
 
+## Train on a Vulkan GPU
+
+Install `wgpu==0.28.1` and NumPy into the same Python environment. The Vulkan trainer requires a discrete or integrated Vulkan adapter. It records the selected adapter in the checkpoint and training report. The GPU computes logits, cross-entropy gradients and weight updates for the action and boundary classifiers. FFmpeg, fixed feature extraction, frozen DINOv2 descriptors and validation use the CPU in this path. The checkpoint runs through the same Qt application command as other policies.
+
+```sh
+uv pip install --python ~/.venvs/kiyoedit/bin/python 'wgpu==0.28.1' 'numpy<3'
+KIYOEDIT_TEST_VULKAN=1 ~/.venvs/kiyoedit/bin/python -m unittest -v test_vulkan_training
+~/.venvs/kiyoedit/bin/python cut_policy.py train --task auto --device vulkan --vision dinov2 \
+  --train /path/to/train.jsonl --validation /path/to/validation.jsonl --output /new/path/gpu-action-policy.pt
+```
+
+## Build a benchmark from Commons footage
+
+`commons_corpus.py` accepts a source manifest with a `kiyoedit.commons-sources/1` schema and a `sources` array. Each entry has `id`, `title`, `author`, `page`, `download`, `license`, `license_url`, `sha1`, `bytes`, `seconds` and `partition`. Use Commons file pages with CC BY 4.0 or CC0 and the checksums published by Commons. Assign a creator to one partition and provide at least two sources per partition in pairs. With `--download`, the tool fetches missing footage directly from Wikimedia and checks its published size and digest. Existing raw files use the manifest ID as their filename.
+
+```sh
+~/.venvs/kiyoedit/bin/python commons_corpus.py --download \
+  --manifest /path/to/sources.json --raw /path/to/raw --output /new/path/commons-edits
+```
+
+Each pair supplies a continuous Keep clip, a Split clip assembled from two shots, and Trim examples with added held frames and silence at an edge. The labels describe these generated edit tasks. The catalog and per-example lineage accompany the local dataset. Preserve source credit and license details when distributing a derived video.
+
 ## Reproduce the tests
 
 Run `python smoke.py --task auto --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. Add `--vision dinov2` to exercise the frozen visual backbone. The smoke test encodes 64 training clips, 16 validation clips, and 16 held-out clips, trains the action policy, applies all four decisions and exports video with audio. It also tests a 34-second Keep decision across two decoding windows. Use independent footage with human edits to measure editorial quality.

@@ -1,6 +1,7 @@
 """Train, evaluate and run KiyoEdit video editing policies."""
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -16,7 +17,9 @@ import torch
 from torch.nn import functional as F
 
 import vision
-from policy_models import BANDS, DECISIONS, EDIT_TASKS, CutPolicy, Decision, JointPolicy, choose, decision_metrics
+from policy_models import (
+    BANDS, DECISIONS, EDIT_TASKS, CutPolicy, Decision, FeaturePolicy, JointPolicy, choose, decision_metrics,
+)
 
 TICKS = 120_000
 AUDIO_RATE = 8_000
@@ -26,6 +29,7 @@ MAX_SECONDS = 30
 FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 CHECKPOINT = "kiyoedit.cut-policy/1"
 JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
+FEATURE_CHECKPOINT = "kiyoedit.feature-policy/1"
 TASKS = (*EDIT_TASKS, "auto")
 SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim", "kiyoedit.keep/1": "keep"}
 
@@ -333,9 +337,11 @@ def evaluate(model, paths):
     return measure(comparisons)
 
 
-def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split"):
+def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split", device="cpu"):
     if output.exists():
         raise ValueError("Checkpoint path already exists")
+    if device not in ("cpu", "vulkan") or (device == "vulkan" and task != "auto"):
+        raise ValueError("Vulkan training requires --task auto")
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     generator = torch.Generator().manual_seed(seed)
@@ -345,9 +351,13 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
     if joint:
         require_decisions("train", training)
         require_decisions("validation", validation)
-    model = JointPolicy(semantic) if joint else CutPolicy(semantic)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
-    with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp:
+    if device == "vulkan":
+        schema, model = FEATURE_CHECKPOINT, FeaturePolicy(semantic)
+    elif joint:
+        schema, model = JOINT_CHECKPOINT, JointPolicy(semantic)
+    else:
+        schema, model = CHECKPOINT, CutPolicy(semantic)
+    with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp, ExitStack() as resources:
         cache = Path(temp)
         train_paths = prepare(training, cache / "train", generator, semantic)
         if joint:
@@ -356,32 +366,35 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
         else:
             val_paths = prepare(validation, cache / "validation", generator, semantic)
             validate = evaluate
+        if device == "vulkan":
+            from vulkan_training import VulkanTrainer
+
+            trainer = VulkanTrainer(model, train_paths)
+            resources.callback(trainer.close)
+            training_device = {"backend": "Vulkan", "name": trainer.adapter["device"],
+                               "driver": trainer.adapter["description"]}
+            train_epoch = trainer.epoch
+        else:
+            training_device = {"backend": "PyTorch", "name": "CPU"}
+            optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
+
+            def train_epoch():
+                return torch_epoch(model, optimizer, train_paths, generator)
+
         initial = validate(model, val_paths)
         best = None
         for epoch in range(epochs):
-            model.train()
-            loss_sum = 0.0
-            for index in torch.randperm(len(train_paths), generator=generator).tolist():
-                features, label, cut = torch.load(train_paths[index], weights_only=True)
-                optimizer.zero_grad()
-                if joint:
-                    loss = model.loss(features, Decision(label, cut))
-                else:
-                    logits = model(*features)
-                    loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
-                loss.backward()
-                optimizer.step()
-                loss_sum += float(loss.detach())
+            loss = train_epoch()
             metrics = validate(model, val_paths)
-            print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(train_paths), **metrics}), flush=True)
+            print(json.dumps({"epoch": epoch + 1, "loss": loss, "device": training_device, **metrics}), flush=True)
             score = (metrics["correct_action_within_two_frames"], -metrics["false_edit_rate_on_keep"]) if joint else (
                 -metrics["mean_error_frames"],)
             if best is None or score > best_score:
                 best_score = score
-                best = {"schema": JOINT_CHECKPOINT if joint else CHECKPOINT, "task": task, "vision": vision.NAME if semantic else "rgb",
+                best = {"schema": schema, "task": task, "vision": vision.NAME if semantic else "rgb",
                         "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
-                        "train_clips": len(train_paths), "seed": seed, "seen": seen}
+                        "train_clips": len(train_paths), "seed": seed, "seen": seen, "device": training_device}
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".kiyoedit-", delete=False) as file:
         temp = file.name
         try:
@@ -393,15 +406,36 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
     return {key: value for key, value in best.items() if key not in {"weights", "seen"}}
 
 
+def torch_epoch(model, optimizer, paths, generator):
+    model.train()
+    loss_sum = 0.0
+    for index in torch.randperm(len(paths), generator=generator).tolist():
+        features, label, cut = torch.load(paths[index], weights_only=True)
+        optimizer.zero_grad()
+        if isinstance(model, JointPolicy):
+            loss = model.loss(features, Decision(label, cut))
+        else:
+            logits = model(*features)
+            loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
+        loss.backward()
+        optimizer.step()
+        loss_sum += float(loss.detach())
+    return loss_sum / len(paths)
+
+
 def load_model(checkpoint):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     task = state.get("task", "split")
-    if (state["schema"], task) not in {(CHECKPOINT, edit) for edit in EDIT_TASKS} | {(JOINT_CHECKPOINT, "auto")}:
+    schema = state["schema"]
+    if (schema, task) not in {(CHECKPOINT, edit) for edit in EDIT_TASKS} | {
+        (JOINT_CHECKPOINT, "auto"), (FEATURE_CHECKPOINT, "auto"),
+    }:
         raise ValueError("Unsupported KiyoEdit checkpoint or editing task")
     backbone = state.get("vision", "rgb")
     if backbone not in ("rgb", vision.NAME):
         raise ValueError("Unsupported vision backbone in the checkpoint")
-    model = (JointPolicy if task == "auto" else CutPolicy)(semantic=backbone == vision.NAME)
+    policy = {CHECKPOINT: CutPolicy, JOINT_CHECKPOINT: JointPolicy, FEATURE_CHECKPOINT: FeaturePolicy}[schema]
+    model = policy(semantic=backbone == vision.NAME)
     model.load_state_dict(state["weights"])
     model.eval()
     return model, state
@@ -504,7 +538,7 @@ def test_checkpoint(checkpoint, test_logs):
     model, state = load_model(checkpoint)
     test = read_labels(test_logs, state.get("task", "split"))
     require_disjoint(state["seen"], identity(test, {}))
-    if isinstance(model, JointPolicy):
+    if state.get("task") == "auto":
         require_decisions("test", test)
         return decision_metrics((example.decision, decide_segment(model, example.segment)) for example in test)
     comparisons = []
@@ -520,7 +554,7 @@ def test_checkpoint(checkpoint, test_logs):
 
 def predict(checkpoint, segment):
     model, state = load_model(checkpoint)
-    if isinstance(model, JointPolicy):
+    if state.get("task") == "auto":
         return decide_segment(model, segment)
     cut, _ = rank_segment(model, segment)
     return Decision(state.get("task", "split"), cut)
@@ -672,6 +706,8 @@ def main():
     train_args.add_argument("--seed", type=int, default=2026)
     train_args.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
     train_args.add_argument("--task", choices=TASKS, default="split")
+    train_args.add_argument("--device", choices=("cpu", "vulkan"), default="cpu",
+                            help="Use hardware Vulkan classifiers with --task auto")
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
@@ -691,7 +727,7 @@ def main():
             if args.epochs < 1:
                 raise ValueError("--epochs must be positive")
             result = train(args.train, args.validation, args.output, args.epochs, args.seed,
-                           semantic=args.vision == "dinov2", task=args.task)
+                           semantic=args.vision == "dinov2", task=args.task, device=args.device)
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         elif args.command == "inspect-dataset":

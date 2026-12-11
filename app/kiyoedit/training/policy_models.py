@@ -82,6 +82,39 @@ class JointPolicy(nn.Module):
         return loss
 
 
+class FeaturePolicy(nn.Module):
+    """Learn action and boundary classifiers over audiovisual window features."""
+
+    def __init__(self, semantic=False):
+        super().__init__()
+        self.semantic = semantic
+        width = 48 + BANDS + 4 + (vision.CHANNELS if semantic else 0)
+        self.action = nn.Linear(width * 2, len(DECISIONS))
+        self.boundary = nn.Linear(width, len(DECISIONS))
+        self.register_buffer("action_mean", torch.zeros(width * 2))
+        self.register_buffer("action_scale", torch.ones(width * 2))
+        self.register_buffer("boundary_mean", torch.zeros(width))
+        self.register_buffer("boundary_scale", torch.ones(width))
+
+    def encode(self, frames, audio, context):
+        frames = frames.float() / 255
+        spatial = F.avg_pool2d((frames[1:] - frames[:-1]).abs(), 6).flatten(1)
+        audio_change = (audio[1:] - audio[:-1]).abs()
+        change = torch.cat((spatial.mean(1, keepdim=True),
+                            audio_change.mean(1, keepdim=True)), dim=1)
+        counts = torch.arange(1, len(change) + 1, dtype=change.dtype, device=change.device)[:, None]
+        leading = change.cumsum(0) / counts
+        trailing = (change.flip(0).cumsum(0) / counts).flip(0)
+        return torch.cat((spatial, audio_change, leading, trailing, context), dim=1)
+
+    def classify(self, average, peak):
+        return self.action((torch.cat((average, peak)) - self.action_mean) / self.action_scale)
+
+    def rank(self, evidence):
+        scores = self.boundary((evidence - self.boundary_mean) / self.boundary_scale)
+        return scores[:, 1:] - scores[:, :1]
+
+
 def choose(kinds, frames):
     if not torch.isfinite(kinds).all():
         raise ValueError("Policy generated non-finite action scores")
