@@ -2,7 +2,7 @@
 
 KiyoEdit Core is the Rust protocol and timeline runtime for the native desktop editor. Its headless `kiyoedit` executable accepts VECP 0.1 over stdin and returns observations, action acknowledgements and structured errors on stdout. The command caller supplies editing decisions. See the [VECP 0.1 specification](protocols/vecp/v0.1/spec.md) for action semantics and conformance rules.
 
-The headless runtime has its own project state and render path. The native Qt adapter below controls the open desktop project through the editor’s own timeline and history. The desktop can record Split and Trim examples for the [learned editing policy](training/README.md).
+The headless runtime has its own project state and render path. The native Qt adapter below controls the open desktop project through the editor’s own timeline and history. The desktop can record Keep, Split and Trim examples for the [learned editing policy](training/README.md).
 
 ## Build and test
 

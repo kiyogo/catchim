@@ -61,15 +61,18 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             }
             clips.push_back({{"id", clip.id().str()}, {"type", editor::clipTypeToString(clip.type())},
                              {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
-                             {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()}});
+                             {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()},
+                             {"plain_video", isPlainVideo(clip)}});
         }
         tracks.push_back({{"id", track->id().str()}, {"locked", track->isLocked()}, {"clips", std::move(clips)}});
     }
+    auto selection = json::array();
+    for (const auto& id : engine.selectedClips()) selection.push_back(id.str());
     return {{"project", project.metadata().id.str()}, {"scene", project.currentSceneId().str()},
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
             {"canvas", {{"width", project.settings().canvasSize.width}, {"height", project.settings().canvasSize.height}}},
             {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)},
-            {"video_sources", std::move(videoSources)}};
+            {"video_sources", std::move(videoSources)}, {"selected_clips", std::move(selection)}};
 }
 
 } // namespace

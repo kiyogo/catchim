@@ -4,7 +4,8 @@ from fractions import Fraction
 import tempfile
 import unittest
 
-from cut_policy import Segment, edit_action, frames_at, fps_ratio, read_labels, validate_partitions, windows
+from cut_policy import Segment, edit_action, frames_at, fps_ratio, inspect_dataset, read_labels, validate_partitions, windows
+from policy_models import Decision, decision_metrics
 from vision import boundary_pairs
 
 
@@ -71,6 +72,50 @@ class DatasetTests(unittest.TestCase):
         segment = Segment(self.source, fps, 20_000, 30)
         self.assertEqual(edit_action("trim-start", "clip", segment, 7, 120_120)["source"], {"start": 12, "end": 34})
         self.assertEqual(edit_action("trim-end", "clip", segment, 17, 120_120)["source"], {"start": 5, "end": 22})
+
+    def test_auto_uses_latest_active_decision_for_the_same_observation(self):
+        keep = {**self.sample, "schema": "kiyoedit.keep/1", "operation": "keep", "event_id": "keep"}
+        undo = {**self.sample, "operation": "undo"}
+        redo = {**self.sample, "operation": "redo"}
+        kept, = read_labels([self.log("keep", [self.sample, undo, keep])], "auto")
+        self.assertEqual(kept.decision, Decision("keep", None))
+        redone, = read_labels([self.log("redo", [self.sample, undo, keep, redo])], "auto")
+        self.assertEqual(redone.decision, Decision("split", 10))
+        self.assertEqual(read_labels([self.log("legacy", [keep, self.sample])])[0].cut, 10)
+
+    def test_dataset_preflight_checks_the_held_out_partition(self):
+        train = self.log("train", [self.sample])
+        second = self.root / "second.mp4"
+        second.write_bytes(b"validation bytes")
+        validation = self.log("valid", [{**self.sample, "project": "valid", "path": str(second)}])
+        reused = self.log("test", [{**self.sample, "project": "test"}])
+        with self.assertRaisesRegex(ValueError, "share media bytes"):
+            inspect_dataset([train], [validation], [reused])
+        third = self.root / "third.mp4"
+        third.write_bytes(b"test bytes")
+        test = self.log("held-out", [{**self.sample, "project": "test", "path": str(third)}])
+        with self.assertRaisesRegex(ValueError, "train is missing explicit decisions for keep"):
+            inspect_dataset([train], [validation], [test])
+
+    def test_keep_cannot_be_serialized_as_an_edit(self):
+        segment = Segment(self.source, Fraction(24), 0, 30)
+        with self.assertRaisesRegex(ValueError, "supported action"):
+            edit_action("keep", "clip", segment, None, 150_000)
+
+
+class DecisionTests(unittest.TestCase):
+    def test_metrics_distinguish_wrong_action_from_wrong_frame(self):
+        metrics = decision_metrics([
+            (Decision("keep", None), Decision("trim-end", 10)),
+            (Decision("split", 10), Decision("split", 13)),
+            (Decision("trim-start", 15), Decision("trim-start", 14)),
+            (Decision("trim-end", 9), Decision("keep", None)),
+        ])
+        self.assertEqual(metrics["action_accuracy"], 0.5)
+        self.assertEqual(metrics["correct_action_within_two_frames"], 0.25)
+        self.assertEqual(metrics["mean_error_frames_on_correct_edits"], 2)
+        self.assertEqual(metrics["always_keep_action_accuracy"], 0.25)
+        self.assertEqual(metrics["false_edit_rate_on_keep"], 1)
 
 
 class VisionTests(unittest.TestCase):

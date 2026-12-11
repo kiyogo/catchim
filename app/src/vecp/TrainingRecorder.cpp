@@ -1,15 +1,32 @@
 #include "TrainingRecorder.h"
 
 #include "DesktopSession.h"
+#include "core/utils/UuidGenerator.h"
 #include "editor/EditorEngine.h"
 #include "editor/history/commands/TimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
 #include "media/MediaLibrary.h"
 #include <QDebug>
 #include <algorithm>
+#include <cmath>
 #include <nlohmann/json.hpp>
 
 namespace catchim::vecp {
+namespace {
+
+nlohmann::json sampleMetadata(const editor::Project& project, const editor::Scene& scene,
+                              const editor::Clip* clip, const media::MediaLibrary& library) {
+    if (!clip || !isPlainVideo(*clip)) return nullptr;
+    const auto asset = library.findAsset(clip->mediaId());
+    if (!asset) return nullptr;
+    const auto path = mediaPath(*asset);
+    if (path.empty()) return nullptr;
+    const auto rate = project.settings().fps;
+    return {{"project", project.metadata().id.str()}, {"scene", scene.id().str()}, {"path", path},
+            {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}}};
+}
+
+} // namespace
 
 TrainingRecorder::TrainingRecorder(editor::EditorEngine& engine, const media::MediaLibrary& library)
     : engine_(engine), library_(library) {}
@@ -25,6 +42,26 @@ bool TrainingRecorder::start(const QString& path) {
     engine_.history().setCommitObserver([this](auto operation, const auto& command) { record(operation, command); });
     observing_ = true;
     return true;
+}
+
+bool TrainingRecorder::recordKeep() {
+    const auto& selected = engine_.selectedClips();
+    if (!file_.isOpen() || selected.size() != 1) return false;
+    const auto& project = engine_.project();
+    const auto* scene = project.activeScene();
+    if (!scene) return false;
+    const auto* clip = scene->timeline().findClip(selected.front());
+    auto entry = sampleMetadata(project, *scene, clip, library_);
+    if (entry.is_null()) return false;
+    const auto rate = project.settings().fps;
+    const auto frames = clip->duration().toSeconds() * rate.toFps();
+    if (clip->trimStart().ticks() < 0 || std::round(frames) < 2) return false;
+    entry.update({
+        {"schema", "kiyoedit.keep/1"}, {"operation", "keep"}, {"event_id", core::UuidGenerator::generateUUID()},
+        {"clip", clip->id().str()}, {"source_in_ticks", clip->trimStart().ticks()},
+        {"duration_ticks", clip->duration().ticks()}
+    });
+    return write(entry);
 }
 
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {
@@ -44,16 +81,9 @@ void TrainingRecorder::record(editor::CommandHistory::Operation operation, const
     if (operation == Operation::Execute) {
         const auto& id = trim ? trim->clip() : split->leftId();
         const auto* clip = timeline.findClip(id);
-        if (!clip || !isPlainVideo(*clip)) return;
-        const auto asset = library_.findAsset(clip->mediaId());
-        if (!asset) return;
-        const auto path = mediaPath(*asset);
-        if (path.empty()) return;
-        const auto fps = project.settings().fps;
-        entry.update({
-            {"project", project.metadata().id.str()}, {"scene", scene->id().str()}, {"path", path},
-            {"fps", {{"numerator", fps.numerator}, {"denominator", fps.denominator}}}
-        });
+        const auto metadata = sampleMetadata(project, *scene, clip, library_);
+        if (metadata.is_null()) return;
+        entry.update(metadata);
         if (trim) {
             const auto& snapshot = trim->beforeSnapshot();
             const auto find = [&](const auto& tracks) -> const editor::Clip* {
@@ -89,11 +119,17 @@ void TrainingRecorder::record(editor::CommandHistory::Operation operation, const
         entry["operation"] = operation == Operation::Undo ? "undo" : "redo";
     }
 
+    write(entry);
+}
+
+bool TrainingRecorder::write(const nlohmann::json& entry) {
     const auto line = entry.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
     if (file_.write(line.data(), line.size()) != static_cast<qint64>(line.size()) || !file_.flush()) {
         qWarning() << "VECP recording stopped:" << file_.errorString();
         file_.close();
+        return false;
     }
+    return true;
 }
 
 } // namespace catchim::vecp

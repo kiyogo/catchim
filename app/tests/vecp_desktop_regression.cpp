@@ -137,7 +137,9 @@ void run() {
     const auto before = observation();
     const auto revision = before.at("revision").get<std::uint64_t>();
     const auto historyBefore = engine.history().undoIndex();
-    require(before["result"]["tracks"][0]["clips"].size() == 1, "native source missing from observation");
+    require(before["result"]["tracks"][0]["clips"].size() == 1 &&
+            before["result"]["tracks"][0]["clips"][0]["plain_video"] == true,
+            "editable native source missing from observation");
     require(sendSplit(revision, 0)["error"]["code"] == "invalid_action", "accepted a boundary split");
     require(sendSplit(revision, 10, id.str())["error"]["code"] == "invalid_action", "accepted duplicate right ID");
     require(engine.history().undoIndex() == historyBefore && observation() == before,
@@ -176,12 +178,18 @@ void run() {
     QApplication::sendEvent(tracks, &down);
     QApplication::sendEvent(tracks, &up);
     require(engine.isClipSelected(right), "native timeline widget cannot select the new clip");
+    const auto selected = observation();
+    require(selected["result"]["selected_clips"] == json::array({right.str()}) &&
+            selected["revision"] == splitState["revision"], "selection did not reach the native observation");
 
     pressKey(window, Qt::Key_Z, Qt::ControlModifier);
     require(!timeline->findClip(right) && timeline->findClip(id)->duration() == duration &&
             !engine.isClipSelected(right), "native Undo did not restore the original clip");
     auto afterUndo = observation();
-    require(afterUndo["result"] == before["result"] && afterUndo["revision"] != revision,
+    auto originalTimeline = before["result"];
+    originalTimeline.erase("selected_clips");
+    afterUndo["result"].erase("selected_clips");
+    require(afterUndo["result"] == originalTimeline && afterUndo["revision"] != revision,
             "Undo did not restore observation with a new revision");
     require(engine.redo() && timeline->findClip(right), "native Redo changed the VECP right ID");
     pressKey(window, Qt::Key_Z, Qt::ControlModifier);
@@ -283,12 +291,26 @@ void run() {
             trimEvents[1]["operation"] == "undo" && trimEvents[1]["event_id"] == trimEvents[0]["event_id"] &&
             trimEvents[2]["operation"] == "redo" && trimEvents[2]["event_id"] == trimEvents[0]["event_id"],
             "only the manual mouse trim and its history should become training labels");
+
+    engine.deselectAll();
+    require(!recorder.recordKeep(), "keep requires exactly one selected video");
+    engine.selectClip(id);
+    const auto keepRevision = engine.editRevision();
+    const auto keepHistory = engine.history().undoIndex();
+    require(recorder.recordKeep(), "could not record a keep decision");
+    require(engine.editRevision() == keepRevision && engine.history().undoIndex() == keepHistory,
+            "keep annotation changed the editor or its undo history");
+    require(captured.seek(0), "could not reread the keep annotation");
+    json last;
+    while (!captured.atEnd()) last = json::parse(captured.readLine().toStdString());
+    require(last["operation"] == "keep" && last["schema"] == "kiyoedit.keep/1" &&
+            last["clip"] == id.str() && last["path"] == videoPath.toStdString() &&
+            last["source_in_ticks"] == draggedSourceIn.ticks() &&
+            last["duration_ticks"] == timeline->findClip(id)->duration().ticks(),
+            "keep annotation differs from the selected clip range");
 }
-void runModel(const QString& python, const QString& policy, const QString& evaluation, const QString& output) {
-    QFile evaluationFile(evaluation);
-    require(evaluationFile.open(QIODevice::ReadOnly), "cannot read the model evaluation");
-    const auto sample = json::parse(evaluationFile.readAll().toStdString());
-    const auto& heldOut = sample.at("predictions").at(0);
+void runModelCase(const QString& python, const QString& policy, const json& sample, const json& heldOut,
+                  const json& expectedAction, const QString& output) {
     const auto path = heldOut.at("video").get<std::string>();
     auto asset = media::MediaProbe::probe(path);
     require(asset.ok() && asset.value()->hasVideo(), "could not import the held-out media");
@@ -305,19 +327,24 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
     engine.project().settings().fps = {fps, 1};
     engine.project().settings().canvasSize = {96, 64};
     const auto duration = TimelineTime::fromTicks(sample.at("frames").get<int>() * core::TICKS_PER_SECOND / fps);
-    const auto expected = TimelineTime::fromTicks(heldOut.at("prediction_frame").get<int>() * core::TICKS_PER_SECOND / fps);
     auto* timeline = engine.activeTimeline();
     const core::ClipId id("held-out");
     editor::Clip clip(id, editor::ClipType::Video, "Held-out footage", TimelineTime::zero(), duration);
     clip.setMediaId(asset.value()->id());
     clip.setSourceDuration(asset.value()->duration());
     require(engine.addClip(timeline->mainTrack().id(), std::move(clip)), "could not add the held-out clip");
+    engine.selectClip(id);
+    const auto startingRevision = engine.editRevision();
+    const auto startingHistory = engine.history().undoIndex();
 
     vecp::LocalServer server(engine, library);
     require(server.start(), "could not start the model's desktop socket");
     QProcess process;
     QStringList args{policy, "apply", "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
-                     "--socket", server.address(), "--clip", QString::fromStdString(id.str())};
+                     "--socket", server.address()};
+    if (sample.value("task", std::string("split")) != "auto") {
+        args << "--clip" << QString::fromStdString(id.str());
+    }
     if (!output.isEmpty()) args << "--export" << output;
     process.start(python, args);
     require(process.waitForStarted(), "could not start the policy CLI");
@@ -327,16 +354,31 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
     }
     const auto result = json::parse(process.readAllStandardOutput().toStdString());
     const auto& action = result.at("action");
-    const auto type = action.at("type").get<std::string>();
-    const auto& expectedAction = sample.at("executed_action");
+    const auto expectedTask = heldOut.value("prediction_task", sample.value("task", std::string("split")));
+    const bool keep = expectedTask == "keep";
+    const auto& decision = result.at("decision");
+    require(decision.at("task") == expectedTask && decision.at("cut") == heldOut.at("prediction_frame"),
+            "desktop and held-out evaluations chose different decisions");
+    require(engine.editRevision() == startingRevision + (keep ? 0 : 1) &&
+            engine.history().undoIndex() == startingHistory + (keep ? 0 : 1),
+            "the decision changed an unexpected number of revisions or history entries");
     if (!output.isEmpty()) {
         const auto& exported = result.at("export").at("result");
-        require(exported.at("source_revision") == result.at("response").at("revision") &&
+        const auto expectedFrames = expectedTask == "trim-end"
+            ? heldOut.at("prediction_frame").get<int>() : sample.at("frames").get<int>();
+        require(exported.at("source_revision") == engine.editRevision() &&
+                exported.at("duration_frames") == expectedFrames &&
                 QFileInfo(output).size() > 0, "the policy did not export the edited native revision");
         std::cout << "Trained model exported the native active scene to " << output.toStdString() << '\n';
     }
-    require(action.at("type") == expectedAction.at("type"), "checkpoint emitted a different editing action");
-    if (type == "timeline.split") {
+    if (keep) {
+        require(action.is_null() && expectedAction.is_null() && result.at("revision") == startingRevision &&
+                timeline->mainTrack().clips().size() == 1, "Keep modified the native timeline");
+    } else if (expectedTask == "split") {
+        require(action.at("type") == expectedAction.at("type") && action.at("type") == "timeline.split",
+                "checkpoint emitted a different editing action");
+        const auto expected = TimelineTime::fromTicks(
+            heldOut.at("prediction_frame").get<int>() * core::TICKS_PER_SECOND / fps);
         const core::ClipId right(action.at("right").get<std::string>());
         const auto* rightClip = timeline->findClip(right);
         require(rightClip && rightClip->startTime() == expected && timeline->findClip(id)->duration() == expected,
@@ -344,7 +386,7 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
         pressKey(window, Qt::Key_Z, Qt::ControlModifier);
         require(!timeline->findClip(right), "native Undo did not remove the model's right clip");
     } else {
-        require(type == "timeline.trim" && action.at("source") == expectedAction.at("source"),
+        require(action.at("type") == "timeline.trim" && action.at("source") == expectedAction.at("source"),
                 "model emitted a different trim range");
         const auto& source = action.at("source");
         const auto sourceIn = TimelineTime::fromTicks(source.at("start").get<int>() * core::TICKS_PER_SECOND / fps);
@@ -355,9 +397,27 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
         pressKey(window, Qt::Key_Z, Qt::ControlModifier);
     }
     require(timeline->findClip(id)->duration() == duration && timeline->findClip(id)->trimStart().ticks() == 0,
-            "native Undo did not restore the model-edited clip");
-    std::cout << "Trained model applied " << type << " on held-out media through the Qt socket at frame "
-              << heldOut.at("prediction_frame") << '\n';
+            "native Undo or Keep did not preserve the original clip");
+    std::cout << "Trained model decided " << expectedTask << " on held-out media through the Qt socket";
+    if (!keep) std::cout << " at frame " << heldOut.at("prediction_frame");
+    std::cout << '\n';
+}
+
+void runModel(const QString& python, const QString& policy, const QString& evaluation, const QString& output) {
+    QFile evaluationFile(evaluation);
+    require(evaluationFile.open(QIODevice::ReadOnly), "cannot read the model evaluation");
+    const auto sample = json::parse(evaluationFile.readAll().toStdString());
+    if (sample.value("task", std::string("split")) != "auto") {
+        runModelCase(python, policy, sample, sample.at("predictions").at(0), sample.at("executed_action"), output);
+        return;
+    }
+    require(output.isEmpty() || (QDir(output).exists() && QDir(output).isEmpty()),
+            "the auto export path must be an existing empty directory");
+    for (const auto* task : {"keep", "split", "trim-start", "trim-end"}) {
+        const auto& heldOut = sample.at("desktop_cases").at(task);
+        const auto path = output.isEmpty() ? QString{} : QDir(output).filePath(QString(task) + ".mp4");
+        runModelCase(python, policy, sample, heldOut, heldOut.at("executed_action"), path);
+    }
 }
 QByteArray mediaCommand(const char* executable, const QStringList& args) {
     QProcess process;

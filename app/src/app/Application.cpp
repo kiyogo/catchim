@@ -12,6 +12,7 @@
 #if !defined(__EMSCRIPTEN__)
 #include "vecp/LocalServer.h"
 #include "vecp/TrainingRecorder.h"
+#include <QShortcut>
 #endif
 #include "ui/MainWindow.h"
 #include "ui/theme/Theme.h"
@@ -75,7 +76,7 @@ int Application::run() {
                       << "Options:\n"
                       << "  --help, -h                         Show this help message\n"
                       << "  --vecp                             Enable a local VECP socket in the native Qt editor\n"
-                      << "  --vecp-record <file.jsonl>        Record native Split/Trim/Undo/Redo to a new local file\n"
+                      << "  --vecp-record <file.jsonl>         Record native Split/Trim and Ctrl+Shift+K for Keep\n"
                       << "  --version, -v                      Display engine & project schema version\n"
                       << "  --diagnose <project.json>          Run diagnostics on project file\n"
                       << "  --render-frame <proj> <time> <out> Render still frame at timestamp to BMP\n"
@@ -183,12 +184,21 @@ int Application::run() {
     mainWindow.resize(config_.windowWidth, config_.windowHeight);
 #if !defined(__EMSCRIPTEN__)
     std::optional<vecp::TrainingRecorder> recorder;
+    std::unique_ptr<QShortcut> keepShortcut;
     if (recordingPath) {
         auto& active = recorder.emplace(*editorEngine_, *mediaLibrary_);
         if (!active.start(QString::fromLocal8Bit(recordingPath))) {
             std::cerr << "VECP recorder: " << active.errorString().toStdString() << '\n';
             return 1;
         }
+        keepShortcut = std::make_unique<QShortcut>(QKeySequence("Ctrl+Shift+K"), &mainWindow);
+        QObject::connect(keepShortcut.get(), &QShortcut::activated, &mainWindow, [&recorder] {
+            if (recorder->recordKeep()) {
+                std::cout << "KiyoEdit: recorded a keep decision." << std::endl;
+            } else {
+                std::cerr << "KiyoEdit: could not record Keep. Select one forward 1x video clip of at least two frames and check that recording is active.\n";
+            }
+        });
     }
     std::optional<vecp::LocalServer> vecpServer;
     if (enableVecp) {

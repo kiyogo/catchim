@@ -3,6 +3,7 @@
 #include <QFile>
 #include <set>
 #include <string>
+#include <nlohmann/json_fwd.hpp>
 
 #include "editor/history/CommandHistory.h"
 
@@ -17,9 +18,11 @@ public:
     ~TrainingRecorder();
 
     bool start(const QString& path);
+    bool recordKeep();
     QString errorString() const { return file_.errorString(); }
 
 private:
+    bool write(const nlohmann::json& entry);
     void record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command);
 
     editor::EditorEngine& engine_;

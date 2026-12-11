@@ -1,4 +1,4 @@
-"""Train and use the first KiyoEdit policy: rank split points in a video clip."""
+"""Train, evaluate and run KiyoEdit video editing policies."""
 
 import argparse
 from dataclasses import dataclass
@@ -13,21 +13,21 @@ import tempfile
 import uuid
 
 import torch
-from torch import nn
 from torch.nn import functional as F
 
 import vision
+from policy_models import BANDS, DECISIONS, EDIT_TASKS, CutPolicy, Decision, JointPolicy, choose, decision_metrics
 
 TICKS = 120_000
 AUDIO_RATE = 8_000
 SIZE = 24
-BANDS = 12
 MAX_FRAMES = 1200
 MAX_SECONDS = 30
 FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 CHECKPOINT = "kiyoedit.cut-policy/1"
-TASKS = ("split", "trim-start", "trim-end")
-SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim"}
+JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
+TASKS = (*EDIT_TASKS, "auto")
+SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim", "kiyoedit.keep/1": "keep"}
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,12 @@ class Segment:
 class Example:
     segment: Segment
     project: str
-    cut: int
+    decision: Decision
+    scene: str
+
+    @property
+    def cut(self):
+        return self.decision.cut
 
 
 def integer(value):
@@ -67,12 +72,14 @@ def frames_at(ticks, fps):
 
 
 def example_for(event, task):
-    if event["operation"] == "split":
-        if task != "split":
+    operation = event["operation"]
+    if operation in ("split", "keep"):
+        if task != "auto" and task != operation:
             return None
         start = integer(event["source_in_ticks"])
         duration = integer(event["duration_ticks"])
-        offset = integer(event["cut_offset_ticks"])
+        offset = integer(event["cut_offset_ticks"]) if operation == "split" else None
+        label = operation
     else:
         if task == "split":
             return None
@@ -85,33 +92,37 @@ def example_for(event, task):
         if start < 0 or new_start < 0 or min(duration, new_duration) <= 0:
             raise ValueError("Invalid trim intervals")
         # Extension needs surrounding source that is absent from the observed clip.
-        if task == "trim-start" and start < new_start < old_end and new_end == old_end:
-            offset = new_start - start
-        elif task == "trim-end" and new_start == start and start < new_end < old_end:
-            offset = new_duration
+        if start < new_start < old_end and new_end == old_end:
+            label, offset = "trim-start", new_start - start
+        elif new_start == start and start < new_end < old_end:
+            label, offset = "trim-end", new_duration
         else:
+            return None
+        if task != "auto" and task != label:
             return None
     rate = event["fps"]
     fps = fps_ratio(rate["numerator"], rate["denominator"])
     project = event["project"]
-    if not isinstance(project, str) or not project:
-        raise ValueError("Invalid project ID")
-    if not 0 < offset < duration or start < 0:
-        raise ValueError("Cut leaves the recorded clip")
-    frames, cut = frames_at(duration, fps), frames_at(offset, fps)
-    if not 0 < cut < frames:
-        raise ValueError("Cut rounds outside the clip at the recorded frame rate")
+    scene = event.get("scene", "")
+    if not isinstance(project, str) or not project or not isinstance(scene, str):
+        raise ValueError("Invalid project or scene ID")
+    if duration <= 0 or start < 0 or (offset is not None and not 0 < offset < duration):
+        raise ValueError("Invalid recorded source range")
+    frames = frames_at(duration, fps)
+    cut = frames_at(offset, fps) if offset is not None else None
+    if frames < 2 or (cut is not None and not 0 < cut < frames):
+        raise ValueError("Cut or clip falls outside the supported frame range")
     media = Path(event["path"])
     if not media.is_absolute():
         raise ValueError("Expected an absolute media path")
-    return Example(Segment(media, fps, start, frames), project, cut)
+    return Example(Segment(media, fps, start, frames), project, Decision(label, cut), scene)
 
 
 def read_labels(paths, task="split"):
     applied = []
     for path in paths:
         records = {}
-        enabled = set()
+        enabled = {}
         with path.open(encoding="utf-8") as stream:
             for line_number, line in enumerate(stream, 1):
                 try:
@@ -128,18 +139,24 @@ def read_labels(paths, task="split"):
                         if key in records:
                             raise ValueError("Duplicate edit ID")
                         records[key] = example_for(event, task)
-                        enabled.add(key)
+                        enabled[key] = None
                     elif operation == "undo" and key in enabled:
-                        enabled.remove(key)
+                        del enabled[key]
                     elif operation == "redo" and key in records and key not in enabled:
-                        enabled.add(key)
+                        enabled[key] = None
                     else:
                         raise ValueError("Invalid undo, redo or operation")
                 except (KeyError, TypeError, ValueError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error
-        applied.extend(example for key, example in records.items() if key in enabled and example is not None)
+        keys = enabled if task == "auto" else records
+        applied.extend(records[key] for key in keys if key in enabled and records[key] is not None)
     if not applied:
         raise ValueError(f"No active recorded edits for {task}")
+    if task == "auto":
+        latest = {}
+        for example in applied:
+            latest[example.project, example.scene, example.segment] = example
+        return list(latest.values())
     return applied
 
 
@@ -169,6 +186,26 @@ def validate_partitions(train, validation):
     first, second = identity(train, hashes), identity(validation, hashes)
     require_disjoint(first, second)
     return {key: sorted(set(first[key]) | set(second[key])) for key in first}
+
+
+def require_decisions(name, examples):
+    counts = {decision: 0 for decision in DECISIONS}
+    for example in examples:
+        counts[example.decision.task] += 1
+    missing = [decision for decision, count in counts.items() if not count]
+    if missing:
+        raise ValueError(f"{name} is missing explicit decisions for {', '.join(missing)}")
+    return counts
+
+
+def inspect_dataset(train_logs, validation_logs, test_logs):
+    training = read_labels(train_logs, "auto")
+    validation = read_labels(validation_logs, "auto")
+    test = read_labels(test_logs, "auto")
+    require_disjoint(validate_partitions(training, validation), identity(test, {}))
+    return {name: require_decisions(name, examples) for name, examples in (
+        ("train", training), ("validation", validation), ("test", test),
+    )}
 
 
 def command(args):
@@ -233,37 +270,20 @@ def decode(segment, semantic=False):
     return video, audio, context
 
 
-class CutPolicy(nn.Module):
-    def __init__(self, semantic=False):
-        super().__init__()
-        self.semantic = semantic
-        self.vision = nn.Sequential(
-            nn.Conv2d(3, 12, 3, padding=1), nn.GELU(), nn.AvgPool2d(3),
-            nn.Conv2d(12, 24, 3, padding=1), nn.GELU(), nn.AdaptiveAvgPool2d(2), nn.Flatten(),
-        )
-        self.audio = nn.Sequential(nn.Linear(BANDS, 16), nn.GELU())
-        channels = 96 + 16 + (vision.CHANNELS if semantic else 0)
-        self.rank = nn.Sequential(nn.Linear(channels, 32), nn.GELU(), nn.Linear(32, 1))
-
-    def forward(self, frames, audio, context):
-        vision = self.vision(frames.float() / 255.0)
-        audio = self.audio(audio)
-        delta = torch.cat(
-            ((vision[1:] - vision[:-1]).abs(), (audio[1:] - audio[:-1]).abs(), context), dim=1
-        )
-        return self.rank(delta).squeeze(1)
-
-
 def fit_window(example, rng):
     segment = example.segment
     limit = frame_limit(segment.fps)
     if segment.frames <= limit:
         return example
-    first = max(0, example.cut - limit + 1)
-    last = min(example.cut - 1, segment.frames - limit)
+    first, last = 0, segment.frames - limit
+    if example.cut is not None:
+        first = max(first, example.cut - limit + 1)
+        last = min(last, example.cut - 1)
     start = int(torch.randint(first, last + 1, (), generator=rng))
     ticks = nearest(start * TICKS / segment.fps)
-    return Example(Segment(segment.path, segment.fps, segment.start_ticks + ticks, limit), example.project, example.cut - start)
+    cut = None if example.cut is None else example.cut - start
+    return Example(Segment(segment.path, segment.fps, segment.start_ticks + ticks, limit),
+                   example.project, Decision(example.decision.task, cut), example.scene)
 
 
 def prepare(examples, directory, rng, semantic=False):
@@ -273,7 +293,7 @@ def prepare(examples, directory, rng, semantic=False):
         example = fit_window(example, rng)
         features = decode(example.segment, semantic)
         path = directory / f"{index}.pt"
-        torch.save((features, example.cut), path)
+        torch.save((features, example.decision.task, example.cut), path)
         paths.append(path)
     return paths
 
@@ -303,7 +323,7 @@ def evaluate(model, paths):
     comparisons = []
     model.eval()
     for path in paths:
-        features, target = torch.load(path, weights_only=True)
+        features, _, target = torch.load(path, weights_only=True)
         scores, pixels = boundary_scores(model, features)
         comparisons.append((
             abs(int(scores.argmax()) + 1 - target),
@@ -321,29 +341,44 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
     generator = torch.Generator().manual_seed(seed)
     training, validation = read_labels(train_logs, task), read_labels(valid_logs, task)
     seen = validate_partitions(training, validation)
-    model = CutPolicy(semantic)
+    joint = task == "auto"
+    if joint:
+        require_decisions("train", training)
+        require_decisions("validation", validation)
+    model = JointPolicy(semantic) if joint else CutPolicy(semantic)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
     with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp:
         cache = Path(temp)
         train_paths = prepare(training, cache / "train", generator, semantic)
-        val_paths = prepare(validation, cache / "validation", generator, semantic)
-        initial = evaluate(model, val_paths)
+        if joint:
+            val_paths = prepare_joint_validation(validation, cache / "validation", semantic)
+            validate = evaluate_joint
+        else:
+            val_paths = prepare(validation, cache / "validation", generator, semantic)
+            validate = evaluate
+        initial = validate(model, val_paths)
         best = None
         for epoch in range(epochs):
             model.train()
             loss_sum = 0.0
             for index in torch.randperm(len(train_paths), generator=generator).tolist():
-                features, cut = torch.load(train_paths[index], weights_only=True)
+                features, label, cut = torch.load(train_paths[index], weights_only=True)
                 optimizer.zero_grad()
-                logits = model(*features)
-                loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
+                if joint:
+                    loss = model.loss(features, Decision(label, cut))
+                else:
+                    logits = model(*features)
+                    loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
                 loss.backward()
                 optimizer.step()
                 loss_sum += float(loss.detach())
-            metrics = evaluate(model, val_paths)
+            metrics = validate(model, val_paths)
             print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(train_paths), **metrics}), flush=True)
-            if best is None or metrics["mean_error_frames"] < best["validation"]["mean_error_frames"]:
-                best = {"schema": CHECKPOINT, "task": task, "vision": vision.NAME if semantic else "rgb",
+            score = (metrics["correct_action_within_two_frames"], -metrics["false_edit_rate_on_keep"]) if joint else (
+                -metrics["mean_error_frames"],)
+            if best is None or score > best_score:
+                best_score = score
+                best = {"schema": JOINT_CHECKPOINT if joint else CHECKPOINT, "task": task, "vision": vision.NAME if semantic else "rgb",
                         "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
                         "train_clips": len(train_paths), "seed": seed, "seen": seen}
@@ -360,14 +395,13 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
 
 def load_model(checkpoint):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if state["schema"] != CHECKPOINT:
-        raise ValueError("Unsupported KiyoEdit checkpoint")
-    if state.get("task", "split") not in TASKS:
-        raise ValueError("Unsupported editing task in the checkpoint")
+    task = state.get("task", "split")
+    if (state["schema"], task) not in {(CHECKPOINT, edit) for edit in EDIT_TASKS} | {(JOINT_CHECKPOINT, "auto")}:
+        raise ValueError("Unsupported KiyoEdit checkpoint or editing task")
     backbone = state.get("vision", "rgb")
     if backbone not in ("rgb", vision.NAME):
         raise ValueError("Unsupported vision backbone in the checkpoint")
-    model = CutPolicy(semantic=backbone == vision.NAME)
+    model = (JointPolicy if task == "auto" else CutPolicy)(semantic=backbone == vision.NAME)
     model.load_state_dict(state["weights"])
     model.eval()
     return model, state
@@ -410,10 +444,69 @@ def rank_segment(model, segment):
     return best_frame, pixel_frame
 
 
+def decoded_windows(segment, semantic):
+    for window, first, keep in windows(segment):
+        yield decode(window, semantic), first, keep
+
+
+def prepare_joint_validation(examples, directory, semantic):
+    directory.mkdir()
+    prepared = []
+    for index, example in enumerate(examples):
+        paths = []
+        for offset, (features, first, keep) in enumerate(decoded_windows(example.segment, semantic)):
+            path = directory / f"{index}-{offset}.pt"
+            torch.save((features, first, keep.start, keep.stop), path)
+            paths.append(path)
+        prepared.append((example.decision, paths))
+    return prepared
+
+
+def cached_windows(paths):
+    for path in paths:
+        features, first, start, stop = torch.load(path, weights_only=True)
+        yield features, first, slice(start, stop)
+
+
+def evaluate_joint(model, prepared):
+    model.eval()
+    return decision_metrics((decision, decide_windows(model, cached_windows(paths))) for decision, paths in prepared)
+
+
+@torch.inference_mode()
+def decide_windows(model, features_by_window):
+    total = 0
+    peak = summation = None
+    best_scores = torch.full((len(EDIT_TASKS),), float("-inf"))
+    best_frames = torch.zeros((len(EDIT_TASKS),), dtype=torch.int64)
+    for features, first, keep in features_by_window:
+        evidence = model.encode(*features)[keep]
+        scores = model.rank(evidence)
+        if not torch.isfinite(scores).all():
+            raise ValueError("Policy generated non-finite boundary scores")
+        values, offsets = scores.max(0)
+        improve = values > best_scores
+        best_scores = torch.where(improve, values, best_scores)
+        best_frames = torch.where(improve, first + offsets, best_frames)
+        window_peak = evidence.amax(0)
+        peak = window_peak if peak is None else torch.maximum(peak, window_peak)
+        window_sum = evidence.sum(0)
+        summation = window_sum if summation is None else summation + window_sum
+        total += len(evidence)
+    return choose(model.classify(summation / total, peak), best_frames)
+
+
+def decide_segment(model, segment):
+    return decide_windows(model, decoded_windows(segment, model.semantic))
+
+
 def test_checkpoint(checkpoint, test_logs):
     model, state = load_model(checkpoint)
     test = read_labels(test_logs, state.get("task", "split"))
     require_disjoint(state["seen"], identity(test, {}))
+    if isinstance(model, JointPolicy):
+        require_decisions("test", test)
+        return decision_metrics((example.decision, decide_segment(model, example.segment)) for example in test)
     comparisons = []
     for example in test:
         best, pixel = rank_segment(model, example.segment)
@@ -425,10 +518,16 @@ def test_checkpoint(checkpoint, test_logs):
     return measure(comparisons)
 
 
-def suggest(checkpoint, segment):
-    model, _ = load_model(checkpoint)
+def predict(checkpoint, segment):
+    model, state = load_model(checkpoint)
+    if isinstance(model, JointPolicy):
+        return decide_segment(model, segment)
     cut, _ = rank_segment(model, segment)
-    return cut
+    return Decision(state.get("task", "split"), cut)
+
+
+def suggest(checkpoint, segment):
+    return predict(checkpoint, segment).cut
 
 
 class DesktopClient:
@@ -470,6 +569,8 @@ def split_action(clip, cut):
 
 
 def edit_action(task, clip, segment, cut, duration_ticks):
+    if task not in EDIT_TASKS or not 0 < cut < segment.frames:
+        raise ValueError("An edit needs a supported action and an interior frame")
     if task == "split":
         return split_action(clip, cut)
 
@@ -494,7 +595,7 @@ def edit_action(task, clip, segment, cut, duration_ticks):
     return {"type": "timeline.trim", "clip": clip, "source": {"start": start_frame, "end": end_frame}}
 
 
-def apply_desktop(checkpoint, address, clip_id, output=None, export_size=None):
+def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None):
     if output is not None:
         output = output.absolute()
         if output.suffix.lower() != ".mp4" or not output.parent.is_dir() or os.path.lexists(output):
@@ -515,30 +616,47 @@ def apply_desktop(checkpoint, address, clip_id, output=None, export_size=None):
                                            canvas["height"] + canvas["height"] % 2)
             if any(side < 2 or side > 4096 or side % 2 for side in (width, height)):
                 raise ValueError("Choose even export dimensions between 2 and 4096")
+        if clip_id is None:
+            if "selected_clips" not in timeline:
+                raise ValueError("This desktop build requires an explicit --clip ID")
+            selected = timeline["selected_clips"]
+            if len(selected) != 1:
+                raise ValueError("Select exactly one video clip on the native timeline or pass --clip")
+            clip_id = selected[0]
         clip = next((c for track in timeline["tracks"] for c in track["clips"] if c["id"] == clip_id), None)
         if clip is None or clip["type"] != "video":
             raise ValueError("Select a video clip in the active scene")
+        if not clip.get("plain_video", True):
+            raise ValueError("Policy inference requires forward 1x video without keyframes")
         media = timeline["video_sources"].get(clip["media"])
         if media is None:
             raise ValueError("The selected clip's source file is unavailable")
         start, duration = clip["source_in_ticks"], clip["duration_ticks"]
         # The core validates strict interior again after checking the observed revision.
         segment = Segment(Path(media), fps, start, frames_at(duration, fps))
-        model, state = load_model(checkpoint)
-        at, _ = rank_segment(model, segment)
-        action = edit_action(state.get("task", "split"), clip_id, segment, at, duration)
-        response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
-                                   "actions": [action]})
-        result = {"action": action, "response": response}
+        decision = predict(checkpoint, segment)
+        revision = observation["revision"]
+        result = {"decision": {"task": decision.task, "cut": decision.cut}, "action": None}
+        if decision.task == "keep":
+            if client.request({"type": "timeline.inspect"})["revision"] != revision:
+                raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
+            result["revision"] = revision
+        else:
+            action = edit_action(decision.task, clip_id, segment, decision.cut, duration)
+            response = client.request({"type": "actions.apply", "expected_revision": revision,
+                                       "actions": [action]})
+            revision = response["revision"]
+            result.update(action=action, response=response, revision=revision)
         if output is not None:
             try:
                 result["export"] = client.request(
-                    {"type": "export.video", "expected_revision": response["revision"],
+                    {"type": "export.video", "expected_revision": revision,
                      "path": str(output), "width": width, "height": height},
                     timeout=None,
                 )
             except (OSError, ValueError) as error:
-                raise ValueError(f"Edit committed at revision {response['revision']}. Export failed: {error}") from error
+                outcome = "Clip kept" if decision.task == "keep" else "Edit committed"
+                raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
         return result
 
 
@@ -557,10 +675,14 @@ def main():
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
-    apply = commands.add_parser("apply", help="Apply one inferred edit to the native editor on Unix")
+    inspect_args = commands.add_parser("inspect-dataset", help="Check action coverage and source separation for auto training")
+    inspect_args.add_argument("--train", action="append", type=Path, required=True)
+    inspect_args.add_argument("--validation", action="append", type=Path, required=True)
+    inspect_args.add_argument("--test", action="append", type=Path, required=True)
+    apply = commands.add_parser("apply", help="Run a decision on a native Qt clip on Unix")
     apply.add_argument("--checkpoint", type=Path, required=True)
     apply.add_argument("--socket", required=True)
-    apply.add_argument("--clip", required=True)
+    apply.add_argument("--clip", help="Use a clip ID instead of the single clip selected in the editor")
     apply.add_argument("--export", type=Path, metavar="NEW_MP4", help="Export the edited native timeline")
     apply.add_argument("--export-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     args = parser.parse_args()
@@ -572,6 +694,8 @@ def main():
                            semantic=args.vision == "dinov2", task=args.task)
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
+        elif args.command == "inspect-dataset":
+            result = inspect_dataset(args.train, args.validation, args.test)
         else:
             if args.export_size is not None and args.export is None:
                 raise ValueError("--export-size requires --export")
