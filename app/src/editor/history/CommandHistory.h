@@ -12,6 +12,8 @@ public:
     explicit CommandHistory(size_t maxHistory = 100);
 
     bool execute(std::unique_ptr<EditorCommand> command);
+    // Keeps ownership with the caller on failure so it can inspect the command.
+    bool tryExecute(std::unique_ptr<EditorCommand>& command);
     bool undo();
     bool redo();
 

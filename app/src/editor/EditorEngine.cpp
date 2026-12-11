@@ -1,8 +1,6 @@
 #include "EditorEngine.h"
 #include "project/ProjectSerializer.h"
 #include "history/commands/TimelineCommands.h"
-#include "history/commands/BatchCommand.h"
-#include <limits>
 #include "history/commands/AdvancedTimelineCommands.h"
 #include "history/commands/InsertElementCommand.h"
 #include "history/commands/ToggleSourceAudioSeparationCommand.h"
@@ -202,29 +200,7 @@ bool EditorEngine::trimClipEnd(const core::ClipId& clipId, core::TimelineTime ne
 bool EditorEngine::trimClipSource(const core::ClipId& clipId, core::TimelineTime sourceIn,
                                   core::TimelineTime sourceOut) {
     auto* timeline = activeTimeline();
-    const auto* clip = timeline ? timeline->findClip(clipId) : nullptr;
-    if (!clip || sourceIn >= sourceOut || clip->duration().ticks() <= 0 || clip->trimStart().ticks() < 0) {
-        return false;
-    }
-    const auto maximum = std::numeric_limits<std::int64_t>::max();
-    const auto oldIn = clip->trimStart();
-    const auto duration = clip->duration();
-    const auto start = clip->startTime();
-    if (oldIn.ticks() > maximum - duration.ticks() || start.ticks() > maximum - duration.ticks()) return false;
-
-    const auto oldOut = oldIn + duration;
-    if (sourceIn < oldIn || sourceOut > oldOut || (sourceIn == oldIn && sourceOut == oldOut)) return false;
-
-    auto command = std::make_unique<BatchCommand>("Trim Clip Source");
-    if (sourceOut < oldOut) {
-        command->addCommand(std::make_unique<TrimClipCommand>(
-            *timeline, clipId, TrimClipCommand::Edge::End, sourceOut - oldIn));
-    }
-    if (sourceIn > oldIn) {
-        command->addCommand(std::make_unique<TrimClipCommand>(
-            *timeline, clipId, TrimClipCommand::Edge::Start, start + (sourceIn - oldIn)));
-    }
-    return history_.execute(std::move(command));
+    return timeline && history_.execute(makeTrimClipSourceCommand(*timeline, clipId, sourceIn, sourceOut));
 }
 
 bool EditorEngine::splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,

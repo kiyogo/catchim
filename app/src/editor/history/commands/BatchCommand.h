@@ -29,6 +29,7 @@ public:
 
     size_t count() const noexcept { return commands_.size(); }
     bool empty() const noexcept { return commands_.empty(); }
+    size_t failedAt() const noexcept { return failedAt_; }
 
     const std::vector<std::unique_ptr<EditorCommand>>& commands() const noexcept { return commands_; }
 
@@ -36,6 +37,7 @@ private:
     std::vector<std::unique_ptr<EditorCommand>> commands_;
     std::string name_;
     size_t executedCount_{0};
+    size_t failedAt_{0};
 };
 
 /**

@@ -1,4 +1,6 @@
 #include "TimelineCommands.h"
+#include "BatchCommand.h"
+#include <limits>
 
 namespace catchim::editor {
 
@@ -115,6 +117,33 @@ bool TrimClipCommand::undo() {
     Track* track = timeline_.findTrackContainingClip(clipId_);
     if (track) track->sortClips();
     return true;
+}
+
+std::unique_ptr<EditorCommand> makeTrimClipSourceCommand(Timeline& timeline, const core::ClipId& clipId,
+                                                        core::TimelineTime sourceIn, core::TimelineTime sourceOut) {
+    const auto* clip = timeline.findClip(clipId);
+    if (!clip || sourceIn >= sourceOut || clip->duration().ticks() <= 0 || clip->trimStart().ticks() < 0) {
+        return nullptr;
+    }
+    const auto maximum = std::numeric_limits<std::int64_t>::max();
+    const auto oldIn = clip->trimStart();
+    const auto duration = clip->duration();
+    const auto start = clip->startTime();
+    if (oldIn.ticks() > maximum - duration.ticks() || start.ticks() > maximum - duration.ticks()) return nullptr;
+
+    const auto oldOut = oldIn + duration;
+    if (sourceIn < oldIn || sourceOut > oldOut || (sourceIn == oldIn && sourceOut == oldOut)) return nullptr;
+
+    auto command = std::make_unique<BatchCommand>("Trim Clip Source");
+    if (sourceOut < oldOut) {
+        command->addCommand(std::make_unique<TrimClipCommand>(
+            timeline, clipId, TrimClipCommand::Edge::End, sourceOut - oldIn));
+    }
+    if (sourceIn > oldIn) {
+        command->addCommand(std::make_unique<TrimClipCommand>(
+            timeline, clipId, TrimClipCommand::Edge::Start, start + (sourceIn - oldIn)));
+    }
+    return command;
 }
 
 // --- SplitClipCommand ---

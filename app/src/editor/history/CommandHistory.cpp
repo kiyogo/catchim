@@ -8,6 +8,10 @@ CommandHistory::CommandHistory(size_t maxHistory)
 }
 
 bool CommandHistory::execute(std::unique_ptr<EditorCommand> command) {
+    return tryExecute(command);
+}
+
+bool CommandHistory::tryExecute(std::unique_ptr<EditorCommand>& command) {
     if (!command) return false;
 
     if (!command->execute()) {

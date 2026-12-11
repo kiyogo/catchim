@@ -4,7 +4,10 @@ from fractions import Fraction
 import tempfile
 import unittest
 
-from cut_policy import Segment, edit_action, frames_at, fps_ratio, inspect_dataset, read_labels, validate_partitions, windows
+from cut_policy import (
+    Segment, desktop_targets, edit_action, frames_at, fps_ratio, inspect_dataset, read_labels,
+    validate_partitions, windows,
+)
 from policy_models import Decision, decision_metrics
 from vision import boundary_pairs
 
@@ -101,6 +104,37 @@ class DatasetTests(unittest.TestCase):
         segment = Segment(self.source, Fraction(24), 0, 30)
         with self.assertRaisesRegex(ValueError, "supported action"):
             edit_action("keep", "clip", segment, None, 150_000)
+
+
+class DesktopTargetsTests(unittest.TestCase):
+    def test_scene_reports_skipped_targets_and_explicit_selection_is_strict(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "clip.mp4"
+            source.touch()
+            base = {"id": "main", "type": "video", "media": "media", "plain_video": True,
+                    "source_in_ticks": 0, "duration_ticks": 120_000}
+            timeline = {
+                "tracks": [
+                    {"locked": False, "clips": [
+                        base, {**base, "id": "other"}, {**base, "id": "missing", "media": "offline"},
+                        {**base, "id": "audio", "type": "audio"},
+                    ]},
+                    {"locked": True, "clips": [{**base, "id": "locked"}]},
+                ],
+                "selected_clips": ["other", "main"],
+                "video_sources": {"media": str(source), "offline": str(source.with_name("offline.mp4"))},
+            }
+            fps = Fraction(24)
+            targets, skipped = desktop_targets(timeline, fps, None, True)
+            self.assertEqual([ident for ident, _, _ in targets], ["main", "other"])
+            self.assertEqual([item["clip"] for item in skipped], ["missing", "locked"])
+            targets, skipped = desktop_targets(timeline, fps, None, False)
+            self.assertEqual([ident for ident, _, _ in targets], ["other", "main"])
+            self.assertFalse(skipped)
+            with self.assertRaisesRegex(ValueError, "locked"):
+                desktop_targets(timeline, fps, ["main", "locked"], False)
+            with self.assertRaisesRegex(ValueError, "only once"):
+                desktop_targets(timeline, fps, ["main", "main"], False)
 
 
 class DecisionTests(unittest.TestCase):

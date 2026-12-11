@@ -29,6 +29,7 @@ bool BatchCommand::execute() {
     executedCount_ = 0;
     for (size_t i = 0; i < commands_.size(); ++i) {
         if (!commands_[i]->execute()) {
+            failedAt_ = i;
             // Rollback already executed commands in reverse
             for (size_t j = executedCount_; j > 0; --j) {
                 commands_[j - 1]->undo();

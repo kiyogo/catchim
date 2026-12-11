@@ -79,6 +79,9 @@ private:
     bool initialized_{false};
 };
 
+std::unique_ptr<EditorCommand> makeTrimClipSourceCommand(Timeline& timeline, const core::ClipId& clipId,
+                                                        core::TimelineTime sourceIn, core::TimelineTime sourceOut);
+
 class SplitClipCommand : public EditorCommand {
 public:
     SplitClipCommand(Timeline& timeline, core::ClipId clipId, core::TimelineTime splitTime,

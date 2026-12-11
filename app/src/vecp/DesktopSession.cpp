@@ -1,9 +1,12 @@
 #include "DesktopSession.h"
 
 #include "editor/EditorEngine.h"
+#include "editor/history/commands/BatchCommand.h"
+#include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
 #include <initializer_list>
 #include <limits>
+#include <unordered_set>
 #include <nlohmann/json.hpp>
 
 namespace catchim::vecp {
@@ -12,6 +15,7 @@ namespace {
 using nlohmann::json;
 using core::TimelineTime;
 constexpr auto version = "0.1";
+constexpr std::size_t maxBatch = 256;
 constexpr std::uint64_t maxFrames = 1'000'000'000;
 
 bool fields(const json& object, std::initializer_list<const char*> names) {
@@ -75,6 +79,77 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             {"video_sources", std::move(videoSources)}, {"selected_clips", std::move(selection)}};
 }
 
+
+struct EditError {
+    const char* code;
+    const char* message;
+};
+
+using PreparedEdit = std::variant<std::unique_ptr<editor::EditorCommand>, EditError>;
+
+PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::FrameRate rate,
+                         std::unordered_set<std::string>& targets, std::unordered_set<std::string>& created) {
+    if (!action.is_object() || !action.contains("type") || !action.contains("clip") ||
+        !action["clip"].is_string()) {
+        return EditError{"invalid_action", "Expected timeline.split or timeline.trim with a clip ID"};
+    }
+
+    const core::ClipId id(action["clip"].get<std::string>());
+    const auto* clip = timeline.findClip(id);
+    if (!clip) return EditError{"not_found", "The clip is absent from the active scene"};
+    if (!targets.insert(id.str()).second) {
+        return EditError{"invalid_action", "A desktop batch may target each original clip only once"};
+    }
+    if (!isPlainVideo(*clip)) {
+        return EditError{"invalid_action", "Timeline edits require forward 1x video without keyframes"};
+    }
+    if (action["type"] == "timeline.trim") {
+        if (!fields(action, {"type", "clip", "source"}) || !fields(action["source"], {"start", "end"}) ||
+            !action["source"]["start"].is_number_unsigned() || !action["source"]["end"].is_number_unsigned()) {
+            return EditError{"invalid_action", "Expected timeline.trim with source start and end frames"};
+        }
+        const auto from = action["source"]["start"].get<std::uint64_t>();
+        const auto to = action["source"]["end"].get<std::uint64_t>();
+        if (from >= to || to > maxFrames) {
+            return EditError{"invalid_action", "Trim source range must be nonempty and within the frame limit"};
+        }
+        auto command = editor::makeTrimClipSourceCommand(timeline, id, TimelineTime::fromTicks(offsetTicks(from, rate)),
+                                                        TimelineTime::fromTicks(offsetTicks(to, rate)));
+        if (!command) {
+            return EditError{"invalid_action", "Desktop trim must shorten the source range within native edit constraints"};
+        }
+        return command;
+    }
+
+    if (action["type"] != "timeline.split" || !fields(action, {"type", "clip", "at", "right"}) ||
+        !action["right"].is_string() || !action["at"].is_number_unsigned()) {
+        return EditError{"invalid_action", "Expected timeline.split with clip, at and right"};
+    }
+    const core::ClipId right(action["right"].get<std::string>());
+    const auto at = action["at"].get<std::uint64_t>();
+    if (!validId(right.str()) || timeline.findClip(right) || !created.insert(right.str()).second ||
+        at == 0 || at > maxFrames) {
+        return EditError{"invalid_action", "Use a fresh VECP right ID and a positive frame offset"};
+    }
+    const auto offset = offsetTicks(at, rate);
+    if (offset >= clip->duration().ticks() ||
+        clip->startTime().ticks() > std::numeric_limits<std::int64_t>::max() - clip->duration().ticks() ||
+        clip->trimStart().ticks() > std::numeric_limits<std::int64_t>::max() - offset) {
+        return EditError{"invalid_action", "Split offset must be strictly inside the clip"};
+    }
+    return std::make_unique<editor::SplitClipCommand>(timeline, id,
+                                                     clip->startTime() + TimelineTime::fromTicks(offset), right);
+}
+
+json editResult(const editor::Timeline& timeline, const json& action) {
+    if (action["type"] == "timeline.split") {
+        return {{"left", action["clip"]}, {"right", action["right"]}};
+    }
+    const auto* clip = timeline.findClip(core::ClipId(action["clip"].get<std::string>()));
+    return {{"clip", action["clip"]}, {"start_ticks", clip->startTime().ticks()},
+            {"duration_ticks", clip->duration().ticks()}, {"source_in_ticks", clip->trimStart().ticks()}};
+}
+
 } // namespace
 
 std::string mediaPath(const media::MediaAsset& asset) {
@@ -99,8 +174,8 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     const auto error = [&](const char* code, const char* message) {
         return reply("error", {{"code", code}, {"message", message}});
     };
-    const auto actionError = [&](const char* code, const char* message) {
-        return reply("error", {{"code", code}, {"message", message}, {"action_index", 0}});
+    const auto actionError = [&](std::size_t index, const char* code, const char* message) {
+        return reply("error", {{"code", code}, {"message", message}, {"action_index", index}});
     };
 
     if (line.size() >= maxRequestBytes) return error("invalid_request", "Input line exceeds the size limit");
@@ -121,10 +196,10 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
-                                {"actions", {"timeline.split", "timeline.trim"}}, {"max_batch", 1},
+                                {"actions", {"timeline.split", "timeline.trim"}}, {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
-    const auto* timeline = engine_.activeTimeline();
+    auto* timeline = engine_.activeTimeline();
     if (!timeline) return error("no_project", "Open a project first");
     if (type == "timeline.inspect" && fields(request, {"type"})) {
         return reply("result", inspect(engine_, *timeline, library_));
@@ -159,63 +234,32 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     if (!canEdit) return error("editor_busy", "Finish the native gesture or dialog before editing");
     const auto& actions = request["actions"];
-    if (actions.size() != 1) return error("invalid_action", "Desktop accepts one action per batch");
-    const auto& action = actions.front();
-    if (!action.is_object() || !action.contains("type") || !action.contains("clip") ||
-        !action["clip"].is_string()) {
-        return actionError("invalid_action", "Expected timeline.split or timeline.trim with a clip ID");
-    }
-
-    const core::ClipId id(action["clip"].get<std::string>());
-    const auto* clip = timeline->findClip(id);
-    if (!clip) return actionError("not_found", "The clip is absent from the active scene");
-    if (!isPlainVideo(*clip)) {
-        return actionError("invalid_action", "Timeline edits require forward 1x video without keyframes");
+    if (actions.empty() || actions.size() > maxBatch) {
+        return error("invalid_action", "Desktop accepts 1–256 actions per batch");
     }
     const auto rate = engine_.project().settings().fps;
     if (!validRate(rate)) return error("invalid_timebase", "Project FPS is outside the VECP range");
 
-    if (action["type"] == "timeline.trim") {
-        if (!fields(action, {"type", "clip", "source"}) || !fields(action["source"], {"start", "end"}) ||
-            !action["source"]["start"].is_number_unsigned() || !action["source"]["end"].is_number_unsigned()) {
-            return actionError("invalid_action", "Expected timeline.trim with source start and end frames");
+    std::unordered_set<std::string> targets, created;
+    auto batch = std::make_unique<editor::BatchCommand>("KiyoEdit Timeline Edits");
+    for (std::size_t index = 0; index < actions.size(); ++index) {
+        auto prepared = prepareEdit(*timeline, actions[index], rate, targets, created);
+        if (const auto* rejected = std::get_if<EditError>(&prepared)) {
+            return actionError(index, rejected->code, rejected->message);
         }
-        const auto from = action["source"]["start"].get<std::uint64_t>();
-        const auto to = action["source"]["end"].get<std::uint64_t>();
-        if (from >= to || to > maxFrames) {
-            return actionError("invalid_action", "Trim source range must be nonempty and within the frame limit");
-        }
-        const auto sourceIn = TimelineTime::fromTicks(offsetTicks(from, rate));
-        const auto sourceOut = TimelineTime::fromTicks(offsetTicks(to, rate));
-        if (!engine_.trimClipSource(id, sourceIn, sourceOut)) {
-            return actionError("invalid_action", "Desktop trim must shorten the source range within native edit constraints");
-        }
-        const auto* trimmed = timeline->findClip(id);
-        return reply("result", {{"clip", id.str()}, {"start_ticks", trimmed->startTime().ticks()},
-                                {"duration_ticks", trimmed->duration().ticks()},
-                                {"source_in_ticks", trimmed->trimStart().ticks()}});
+        batch->addCommand(std::get<0>(std::move(prepared)));
     }
 
-    if (action["type"] != "timeline.split" || !fields(action, {"type", "clip", "at", "right"}) ||
-        !action["right"].is_string() || !action["at"].is_number_unsigned()) {
-        return actionError("invalid_action", "Expected timeline.split with clip, at and right");
+    auto* pending = batch.get();
+    std::unique_ptr<editor::EditorCommand> command = std::move(batch);
+    if (!engine_.history().tryExecute(command)) {
+        return actionError(pending->failedAt(), "invalid_action", "The desktop editor rejected the edit");
     }
-    const core::ClipId right(action["right"].get<std::string>());
-    const auto at = action["at"].get<std::uint64_t>();
-    if (!validId(right.str()) || timeline->findClip(right) || at == 0 || at > maxFrames) {
-        return actionError("invalid_action", "Use a fresh VECP right ID and a positive frame offset");
-    }
-    const auto offset = offsetTicks(at, rate);
-    if (offset >= clip->duration().ticks() ||
-        clip->startTime().ticks() > std::numeric_limits<std::int64_t>::max() - clip->duration().ticks() ||
-        clip->trimStart().ticks() > std::numeric_limits<std::int64_t>::max() - offset) {
-        return actionError("invalid_action", "Split offset must be strictly inside the clip");
-    }
+    if (actions.size() == 1) return reply("result", editResult(*timeline, actions.front()));
 
-    if (!engine_.splitClip(id, clip->startTime() + TimelineTime::fromTicks(offset), right)) {
-        return actionError("invalid_action", "The desktop editor rejected the split");
-    }
-    return reply("result", {{"left", id.str()}, {"right", right.str()}});
+    auto results = json::array();
+    for (const auto& action : actions) results.push_back(editResult(*timeline, action));
+    return reply("result", {{"actions", std::move(results)}});
 }
 
 } // namespace catchim::vecp

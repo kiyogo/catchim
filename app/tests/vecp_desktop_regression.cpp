@@ -309,6 +309,82 @@ void run() {
             last["duration_ticks"] == timeline->findClip(id)->duration().ticks(),
             "keep annotation differs from the selected clip range");
 }
+void runBatch() {
+    editor::EditorEngine engine;
+    engine.project().settings().fps = {24, 1};
+    auto* timeline = engine.activeTimeline();
+    const auto main = timeline->mainTrack().id();
+    const auto overlay = timeline->addTrack(editor::TrackType::Video, "Locked video").id();
+    const core::ClipId a("batch-a"), b("batch-b"), right("batch-right");
+    const auto zero = TimelineTime::zero();
+    const auto second = TimelineTime::fromSeconds(1);
+    require(engine.addClip(main, editor::Clip(a, editor::ClipType::Video, "A", zero, second)) &&
+            engine.addClip(overlay, editor::Clip(b, editor::ClipType::Video, "B", second, second)),
+            "could not place batch fixtures");
+    require(engine.addClip(main, editor::Clip(core::ClipId("redo"), editor::ClipType::Video, "Redo", second, second)) &&
+            engine.undo(), "could not create a redo branch");
+    timeline->findTrack(overlay)->setLocked(true);
+    engine.notifyTimelineChanged();
+
+    QTemporaryDir temp;
+    const auto recording = temp.filePath("edits.jsonl");
+    media::MediaLibrary library;
+    vecp::TrainingRecorder recorder(engine, library);
+    require(temp.isValid() && recorder.start(recording), "could not start recording the batch test");
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not start the batch server");
+    Client client(server.address());
+    const auto inspect = [&] { return client.request({{"type", "timeline.inspect"}}); };
+    auto before = inspect();
+    auto transaction = [&](json actions) {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", before["revision"]},
+                               {"actions", std::move(actions)}});
+    };
+    const auto split = json{{"type", "timeline.split"}, {"clip", a.str()}, {"at", 12}, {"right", right.str()}};
+    const auto trim = json{{"type", "timeline.trim"}, {"clip", b.str()}, {"source", {{"start", 6}, {"end", 20}}}};
+    const auto limit = client.request({{"type", "capabilities"}}).at("result").at("max_batch").get<std::size_t>();
+    require(limit == 256 && transaction(json(std::vector<json>(limit + 1, split)))["error"]["code"] == "invalid_action",
+            "desktop did not enforce the advertised batch limit");
+    auto duplicateRight = split;
+    duplicateRight["clip"] = b.str();
+    require(transaction(json::array({split, duplicateRight}))["error"]["action_index"] == 1,
+            "batch accepted duplicate split IDs");
+    require(transaction(json::array({split, split}))["error"]["action_index"] == 1,
+            "batch accepted an original clip twice");
+    const auto failure = transaction(json::array({split, trim}));
+    require(failure["error"]["code"] == "invalid_action" && failure["error"]["action_index"] == 1,
+            "runtime failure did not identify the locked action");
+    require(inspect() == before && engine.canRedo() && !timeline->findClip(right) &&
+            timeline->findClip(a)->duration() == second,
+            "failed batch changed the timeline, revision or redo branch");
+
+    timeline->findTrack(overlay)->setLocked(false);
+    engine.notifyTimelineChanged();
+    before = inspect();
+    const auto previousHistory = engine.history().undoIndex();
+    const auto result = transaction(json::array({split, trim}));
+    require(result["revision"] == before["revision"].get<std::uint64_t>() + 1 &&
+            result["result"]["actions"][0]["right"] == right.str() &&
+            result["result"]["actions"][1]["source_in_ticks"] == 30000 &&
+            engine.history().undoIndex() == previousHistory + 1 && !engine.canRedo(),
+            "successful batch did not publish one revision and one ordered result per edit");
+    const auto after = inspect();
+    require(engine.undo() && inspect()["result"] == before["result"], "one Undo did not restore the whole batch");
+    require(engine.redo() && inspect()["result"] == after["result"], "Redo did not restore the whole batch");
+    require(QFileInfo(recording).size() == 0, "automatic batch produced manual training labels");
+}
+
+json runPolicy(const QString& python, const QStringList& arguments) {
+    QProcess process;
+    process.start(python, arguments);
+    require(process.waitForStarted(), "could not start the policy CLI");
+    require(waitFor([&] { return process.state() == QProcess::NotRunning; }, 30000), "policy CLI timed out");
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        throw std::runtime_error(process.readAllStandardError().toStdString());
+    }
+    return json::parse(process.readAllStandardOutput().toStdString());
+}
+
 void runModelCase(const QString& python, const QString& policy, const json& sample, const json& heldOut,
                   const json& expectedAction, const QString& output) {
     const auto path = heldOut.at("video").get<std::string>();
@@ -339,20 +415,13 @@ void runModelCase(const QString& python, const QString& policy, const json& samp
 
     vecp::LocalServer server(engine, library);
     require(server.start(), "could not start the model's desktop socket");
-    QProcess process;
     QStringList args{policy, "apply", "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
                      "--socket", server.address()};
     if (sample.value("task", std::string("split")) != "auto") {
         args << "--clip" << QString::fromStdString(id.str());
     }
     if (!output.isEmpty()) args << "--export" << output;
-    process.start(python, args);
-    require(process.waitForStarted(), "could not start the policy CLI");
-    require(waitFor([&] { return process.state() == QProcess::NotRunning; }, 30000), "policy CLI timed out");
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        throw std::runtime_error(process.readAllStandardError().toStdString());
-    }
-    const auto result = json::parse(process.readAllStandardOutput().toStdString());
+    const auto result = runPolicy(python, args);
     const auto& action = result.at("action");
     const auto expectedTask = heldOut.value("prediction_task", sample.value("task", std::string("split")));
     const bool keep = expectedTask == "keep";
@@ -403,6 +472,96 @@ void runModelCase(const QString& python, const QString& policy, const json& samp
     std::cout << '\n';
 }
 
+void runModelBatch(const QString& python, const QString& policy, const json& sample, const QString& output) {
+    media::MediaLibrary library;
+    editor::EditorEngine engine;
+    render::RenderEngine renderer(320, 180);
+    ui::MainWindow window(engine, library, renderer);
+    window.resize(1280, 840);
+    window.show();
+    QApplication::processEvents();
+
+    const auto fps = sample.at("fps").get<int>();
+    const auto frames = sample.at("frames").get<int>();
+    const auto tickPerFrame = core::TICKS_PER_SECOND / fps;
+    engine.project().settings().fps = {fps, 1};
+    engine.project().settings().canvasSize = {96, 64};
+    auto* timeline = engine.activeTimeline();
+    const auto main = timeline->mainTrack().id();
+    const auto overlay = timeline->addTrack(editor::TrackType::Video, "Protected overlay").id();
+    const auto duration = TimelineTime::fromTicks(frames * tickPerFrame);
+    const auto& cases = sample.at("desktop_cases");
+    int offset = 0;
+    for (const auto* task : {"keep", "split", "trim-start", "trim-end"}) {
+        auto probe = media::MediaProbe::probe(cases.at(task).at("video").get<std::string>());
+        require(probe.ok() && probe.value()->hasVideo(), "could not import the batch footage");
+        library.addAsset(probe.value());
+        editor::Clip clip(core::ClipId(task), editor::ClipType::Video, task,
+                          TimelineTime::fromTicks(offset * tickPerFrame), duration);
+        clip.setMediaId(probe.value()->id());
+        clip.setSourceDuration(probe.value()->duration());
+        require(engine.addClip(main, std::move(clip)), "could not add the batch clip");
+        if (offset == 0) {
+            editor::Clip locked(core::ClipId("protected"), editor::ClipType::Video, "Protected",
+                                TimelineTime::zero(), TimelineTime::fromTicks(tickPerFrame));
+            locked.setMediaId(probe.value()->id());
+            locked.setSourceDuration(probe.value()->duration());
+            require(engine.addClip(overlay, std::move(locked)), "could not add the protected overlay");
+            timeline->findTrack(overlay)->setLocked(true);
+        }
+        offset += frames;
+    }
+    const auto original = engine.saveProjectToJson();
+    const auto revision = engine.editRevision();
+    const auto undoIndex = engine.history().undoIndex();
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not start the multi-clip model socket");
+    QStringList args{policy, "apply", "--scene",
+                     "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
+                     "--socket", server.address()};
+    if (!output.isEmpty()) args << "--export" << output;
+    const auto result = runPolicy(python, args);
+    require(result.at("revision") == revision + 1 && engine.history().undoIndex() == undoIndex + 1 &&
+            result.at("response").at("result").at("actions").size() == 3,
+            "the model's three edits were not committed as one batch");
+    const auto& skipped = result.at("skipped");
+    require(skipped.size() == 1 && skipped.at(0).at("clip") == "protected" &&
+            timeline->findClip(core::ClipId("protected"))->duration().ticks() == tickPerFrame,
+            "model edited the protected video");
+    const auto& decisions = result.at("decisions");
+    require(decisions.size() == 4, "model did not decide for all four eligible videos");
+    for (const auto& item : decisions) {
+        const auto id = item.at("clip").get<std::string>();
+        const auto& decision = item.at("decision");
+        require(decision.at("task") == id && decision.at("cut") == cases.at(id).at("prediction_frame"),
+                "multi-clip decision differs from single-clip inference");
+        const auto* clip = timeline->findClip(core::ClipId(id));
+        require(clip, "model removed an original clip");
+        if (id == "keep") {
+            require(item.at("action").is_null() && clip->duration() == duration, "Keep modified the selected video");
+        } else if (id == "split") {
+            const auto* right = timeline->findClip(core::ClipId(item.at("action").at("right").get<std::string>()));
+            require(right && right->startTime() == clip->endTime() && right->duration() + clip->duration() == duration,
+                    "batch split did not preserve the clip coverage");
+        } else {
+            const auto& source = cases.at(id).at("executed_action").at("source");
+            require(clip->trimStart().ticks() == source.at("start").get<int>() * tickPerFrame &&
+                    clip->duration().ticks() == (source.at("end").get<int>() - source.at("start").get<int>()) * tickPerFrame,
+                    "batch trim did not reach the predicted source range");
+        }
+    }
+    if (!output.isEmpty()) {
+        const auto& exported = result.at("export").at("result");
+        require(exported.at("source_revision") == revision + 1 && QFileInfo(output).size() > 0 &&
+                exported.at("duration_frames") == frames * 3 + cases.at("trim-end").at("prediction_frame").get<int>(),
+                "native scene was not exported at the edited revision");
+        std::cout << "Trained model exported one edited scene to " << output.toStdString() << '\n';
+    }
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(engine.saveProjectToJson() == original, "native Undo did not restore the model-edited scene");
+    std::cout << "One Qt batch executed four model decisions and restored the scene with one Undo\n";
+}
+
 void runModel(const QString& python, const QString& policy, const QString& evaluation, const QString& output) {
     QFile evaluationFile(evaluation);
     require(evaluationFile.open(QIODevice::ReadOnly), "cannot read the model evaluation");
@@ -418,6 +577,7 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
         const auto path = output.isEmpty() ? QString{} : QDir(output).filePath(QString(task) + ".mp4");
         runModelCase(python, policy, sample, heldOut, heldOut.at("executed_action"), path);
     }
+    runModelBatch(python, policy, sample, output.isEmpty() ? QString{} : QDir(output).filePath("scene.mp4"));
 }
 QByteArray mediaCommand(const char* executable, const QStringList& args) {
     QProcess process;
@@ -585,6 +745,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         run();
+        runBatch();
         if (argc == 4 || argc == 5) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
             QString::fromLocal8Bit(argv[3]), argc == 5 ? QString::fromLocal8Bit(argv[4]) : QString{});
         std::cout << "VECP local socket, native Split, Trim and Undo verified\n";

@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 import hashlib
 import json
@@ -554,10 +554,14 @@ def test_checkpoint(checkpoint, test_logs):
 
 def predict(checkpoint, segment):
     model, state = load_model(checkpoint)
-    if state.get("task") == "auto":
+    return predict_segment(model, state.get("task", "split"), segment)
+
+
+def predict_segment(model, task, segment):
+    if task == "auto":
         return decide_segment(model, segment)
     cut, _ = rank_segment(model, segment)
-    return Decision(state.get("task", "split"), cut)
+    return Decision(task, cut)
 
 
 def suggest(checkpoint, segment):
@@ -575,9 +579,12 @@ class DesktopClient:
             self.socket.close()
             raise
 
-    def request(self, body, timeout=10):
+    def request(self, body, timeout=10, limit=None):
         self.socket.settimeout(timeout)
-        self.stream.write((json.dumps(envelope(body)) + "\n").encode())
+        line = (json.dumps(envelope(body), separators=(",", ":")) + "\n").encode()
+        if limit is not None and len(line) > limit:
+            raise ValueError("The proposed edits exceed the desktop message size. Select fewer clips.")
+        self.stream.write(line)
         self.stream.flush()
         response = json.loads(self.stream.readline())
         if response.get("protocol") != "VECP" or response.get("version") != "0.1":
@@ -629,16 +636,57 @@ def edit_action(task, clip, segment, cut, duration_ticks):
     return {"type": "timeline.trim", "clip": clip, "source": {"start": start_frame, "end": end_frame}}
 
 
-def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None):
+def desktop_targets(timeline, fps, clip_id, scene):
+    clips = {clip["id"]: (track, clip) for track in timeline["tracks"] for clip in track["clips"]}
+    if scene:
+        ids = [ident for ident, (_, clip) in clips.items() if clip["type"] == "video"]
+    elif clip_id is not None:
+        ids = [clip_id] if isinstance(clip_id, str) else clip_id
+    else:
+        if "selected_clips" not in timeline:
+            raise ValueError("This desktop build requires an explicit --clip ID")
+        ids = timeline["selected_clips"]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Choose each target clip only once")
+
+    targets, skipped = [], []
+    for ident in ids:
+        track, clip = clips.get(ident, (None, None))
+        if clip is None or clip["type"] != "video":
+            raise ValueError(f"{ident}: choose a video clip in the active scene")
+        media = timeline["video_sources"].get(clip["media"])
+        start, duration = clip["source_in_ticks"], clip["duration_ticks"]
+        frames = frames_at(duration, fps)
+        if track.get("locked", False):
+            reason = "Track is locked"
+        elif not clip.get("plain_video", True):
+            reason = "Inference requires forward 1x video without keyframes"
+        elif media is None or not Path(media).is_file():
+            reason = "Source file is unavailable"
+        elif start < 0 or frames < 2:
+            reason = "Clip must contain at least two frames at a nonnegative source offset"
+        else:
+            targets.append((ident, Segment(Path(media), fps, start, frames), duration))
+            continue
+        if not scene:
+            raise ValueError(f"{ident}: {reason}")
+        skipped.append({"clip": ident, "reason": reason})
+    if not targets:
+        raise ValueError("No supported video clips found in the requested selection or scene")
+    return targets, skipped
+
+
+def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None, scene=False):
+    if scene and clip_id is not None:
+        raise ValueError("Choose the active scene or explicit clip IDs")
     if output is not None:
         output = output.absolute()
         if output.suffix.lower() != ".mp4" or not output.parent.is_dir() or os.path.lexists(output):
             raise ValueError("Use a new .mp4 path in an existing directory")
     with DesktopClient(address) as client:
-        if output is not None:
-            capabilities = client.request({"type": "capabilities"})["result"]
-            if "export.video" not in capabilities["requests"]:
-                raise ValueError("This desktop build does not advertise native MP4 export")
+        capabilities = client.request({"type": "capabilities"})["result"]
+        if output is not None and "export.video" not in capabilities["requests"]:
+            raise ValueError("This desktop build does not advertise native MP4 export")
         observation = client.request({"type": "timeline.inspect"})
         timeline = observation["result"]
         fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
@@ -650,37 +698,35 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
                                            canvas["height"] + canvas["height"] % 2)
             if any(side < 2 or side > 4096 or side % 2 for side in (width, height)):
                 raise ValueError("Choose even export dimensions between 2 and 4096")
-        if clip_id is None:
-            if "selected_clips" not in timeline:
-                raise ValueError("This desktop build requires an explicit --clip ID")
-            selected = timeline["selected_clips"]
-            if len(selected) != 1:
-                raise ValueError("Select exactly one video clip on the native timeline or pass --clip")
-            clip_id = selected[0]
-        clip = next((c for track in timeline["tracks"] for c in track["clips"] if c["id"] == clip_id), None)
-        if clip is None or clip["type"] != "video":
-            raise ValueError("Select a video clip in the active scene")
-        if not clip.get("plain_video", True):
-            raise ValueError("Policy inference requires forward 1x video without keyframes")
-        media = timeline["video_sources"].get(clip["media"])
-        if media is None:
-            raise ValueError("The selected clip's source file is unavailable")
-        start, duration = clip["source_in_ticks"], clip["duration_ticks"]
-        # The core validates strict interior again after checking the observed revision.
-        segment = Segment(Path(media), fps, start, frames_at(duration, fps))
-        decision = predict(checkpoint, segment)
+
+        targets, skipped = desktop_targets(timeline, fps, clip_id, scene)
+        model, state = load_model(checkpoint)
+        task = state.get("task", "split")
+        decisions = []
+        for ident, segment, duration in targets:
+            decision = predict_segment(model, task, segment)
+            action = None if decision.task == "keep" else edit_action(
+                decision.task, ident, segment, decision.cut, duration,
+            )
+            decisions.append({"clip": ident, "decision": asdict(decision), "action": action})
+
+        actions = [item["action"] for item in decisions if item["action"] is not None]
         revision = observation["revision"]
-        result = {"decision": {"task": decision.task, "cut": decision.cut}, "action": None}
-        if decision.task == "keep":
-            if client.request({"type": "timeline.inspect"})["revision"] != revision:
-                raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
-            result["revision"] = revision
+        if len(decisions) == 1 and not scene:
+            result = {"decision": decisions[0]["decision"], "action": decisions[0]["action"]}
         else:
-            action = edit_action(decision.task, clip_id, segment, decision.cut, duration)
-            response = client.request({"type": "actions.apply", "expected_revision": revision,
-                                       "actions": [action]})
+            result = {"decisions": decisions, "skipped": skipped}
+        if actions:
+            if len(actions) > capabilities["max_batch"]:
+                raise ValueError("The proposed edits exceed the desktop transaction limit. Select fewer clips.")
+            response = client.request({"type": "actions.apply", "expected_revision": revision, "actions": actions},
+                                      limit=capabilities.get("max_line_bytes"))
             revision = response["revision"]
-            result.update(action=action, response=response, revision=revision)
+            result["response"] = response
+        elif client.request({"type": "timeline.inspect"})["revision"] != revision:
+            raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
+        result["revision"] = revision
+
         if output is not None:
             try:
                 result["export"] = client.request(
@@ -689,7 +735,7 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
                     timeout=None,
                 )
             except (OSError, ValueError) as error:
-                outcome = "Clip kept" if decision.task == "keep" else "Edit committed"
+                outcome = "Edits committed" if actions else "Clips kept"
                 raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
         return result
 
@@ -715,10 +761,12 @@ def main():
     inspect_args.add_argument("--train", action="append", type=Path, required=True)
     inspect_args.add_argument("--validation", action="append", type=Path, required=True)
     inspect_args.add_argument("--test", action="append", type=Path, required=True)
-    apply = commands.add_parser("apply", help="Run a decision on a native Qt clip on Unix")
+    apply = commands.add_parser("apply", help="Run decisions on native Qt clips on Unix")
     apply.add_argument("--checkpoint", type=Path, required=True)
     apply.add_argument("--socket", required=True)
-    apply.add_argument("--clip", help="Use a clip ID instead of the single clip selected in the editor")
+    target = apply.add_mutually_exclusive_group()
+    target.add_argument("--clip", action="append", help="Use explicit clip IDs instead of the current selection")
+    target.add_argument("--scene", action="store_true", help="Run on all supported clips in the active scene")
     apply.add_argument("--export", type=Path, metavar="NEW_MP4", help="Export the edited native timeline")
     apply.add_argument("--export-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     args = parser.parse_args()
@@ -735,7 +783,7 @@ def main():
         else:
             if args.export_size is not None and args.export is None:
                 raise ValueError("--export-size requires --export")
-            result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size)
+            result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size, args.scene)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"KiyoEdit: {error}\n")

@@ -34,16 +34,16 @@ Pass `--task trim-start` or `--task trim-end` to train from the corresponding ma
 
 Repeat a dataset flag to load multiple sessions. Dataset inspection counts the active labels and checks all three partitions for shared project IDs or identical source bytes. Use different original footage even when the files are re-encoded. Auto evaluation reports the four-action confusion matrix, the rate of correct decisions within two frames, frame error on correctly identified edits, and the false edit rate on Keep examples. The dedicated Split and Trim tasks report cut error with midpoint and adjacent RGB-difference baselines.
 
-Launch `Catchim --vecp`, select one clip on the timeline, and use the socket announced by the app.
+Launch `Catchim --vecp`, select clips on the timeline, and use the socket announced by the app.
 
 ```sh
 ~/.venvs/kiyoedit/bin/python cut_policy.py apply \
   --checkpoint /new/path/action-policy.pt --socket /tmp/catchim-vecp-...
 ```
 
-Add `--clip CLIP_ID` to choose a clip by ID. Add `--export /new/path/edit.mp4` to export the native scene at the decision's revision, including for Keep. The client uses the current canvas dimensions by default. Use `--export-size 1280 720` to set the output dimensions explicitly.
+Repeat `--clip CLIP_ID` to choose clips by ID, or pass `--scene` to analyze the supported video clips in the active scene. Scene summaries include reasons for skipped video clips, including locked tracks, unavailable sources or unsupported clip settings. Add `--export /new/path/edit.mp4` to export the native scene at the batch revision, including a scene where all decisions were Keep. The client uses the current canvas dimensions by default. Use `--export-size 1280 720` to set the output dimensions explicitly.
 
-The client resolves the clip and source from the initial observation. Split and Trim submit one VECP action at the observed revision. Keep leaves the timeline and history intact. An intervening timeline edit yields a revision conflict. Use normal Undo to revert an applied edit. Trim preserves the placement of other clips. If the untouched edge is off the frame grid, it rounds inward to keep the emitted range inside the clip.
+The client loads the checkpoint once and resolves each clip and source from the initial observation. It plans the entire group, then submits all Split and Trim actions in one VECP transaction at the observed revision. Keep leaves that clip intact. An intervening timeline edit yields a revision conflict. One native Undo restores the entire batch. Trim preserves the placement of other clips. If the untouched edge is off the frame grid, it rounds inward to keep the emitted range inside the clip.
 
 ## Add pretrained visual context
 
@@ -90,4 +90,4 @@ After building the native Qt regression target, the same checkpoint can drive a 
   ~/.venvs/kiyoedit/bin/python "$PWD/cut_policy.py" /path/to/evaluation.json /existing/empty/native-exports
 ```
 
-The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision into that directory. With a single-task report, pass a new MP4 path instead.
+The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision and `scene.mp4` for the combined edit into that directory. With a single-task report, pass a new MP4 path instead.
