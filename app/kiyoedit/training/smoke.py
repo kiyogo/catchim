@@ -9,15 +9,15 @@ import subprocess
 
 import torch
 
-from cut_policy import Segment, TICKS, command, envelope, split_action, suggest, test_checkpoint, train
+from cut_policy import TASKS, Segment, TICKS, command, edit_action, envelope, suggest, test_checkpoint, train
 
 FPS = 24
 FRAMES = 72
 
 
-def generate_examples(output, group, count, rng):
+def generate_examples(output, group, count, rng, task):
     output.mkdir()
-    log = output / "splits.jsonl"
+    log = output / "edits.jsonl"
     examples = []
     with log.open("x", encoding="utf-8") as journal:
         for index in range(count):
@@ -44,36 +44,51 @@ def generate_examples(output, group, count, rng):
                      "-filter_complex", graph, "-map", "[video]", "-map", "[audio]",
                      "-c:v", "libx264", "-threads:v", "1", "-c:a", "aac", str(movie)])
             event = {
-                "schema": "kiyoedit.split/1", "operation": "split", "event_id": f"{group}/{index}",
-                "project": f"{group}-{index}", "path": str(movie),
-                "fps": {"numerator": FPS, "denominator": 1}, "source_in_ticks": 0,
-                "duration_ticks": FRAMES * TICKS // FPS, "cut_offset_ticks": center * TICKS // FPS,
+                "event_id": f"{group}/{index}", "project": f"{group}-{index}", "path": str(movie),
+                "fps": {"numerator": FPS, "denominator": 1},
             }
+            duration = FRAMES * TICKS // FPS
+            boundary = center * TICKS // FPS
+            if task == "split":
+                event.update(schema="kiyoedit.split/1", operation="split", source_in_ticks=0,
+                             duration_ticks=duration, cut_offset_ticks=boundary)
+            else:
+                before = {"source_in_ticks": 0, "duration_ticks": duration, "start_ticks": 0}
+                after = ({"source_in_ticks": boundary, "duration_ticks": duration - boundary, "start_ticks": boundary}
+                         if task == "trim-start" else {**before, "duration_ticks": boundary})
+                event.update(schema="kiyoedit.trim/1", operation="trim", before=before, after=after)
             journal.write(json.dumps(event) + "\n")
             examples.append((movie, center))
     return log, examples
 
 
-def export_with_policy(binary, movie, cut, output):
+def export_with_policy(binary, movie, cut, output, task):
     open_project = {"type": "project.create", "fps": {"numerator": FPS, "denominator": 1}}
     make_clip = {"type": "actions.apply", "expected_revision": 0, "actions": [
         {"type": "media.import", "id": "input", "source": {"path": str(movie)}},
         {"type": "timeline.append", "id": "clip", "media": "input", "source": {"start": 0, "end": FRAMES}},
     ]}
-    action = split_action("clip", cut)
-    split = {"type": "actions.apply", "expected_revision": 1, "actions": [action]}
+    action = edit_action(task, "clip", Segment(movie, Fraction(FPS), 0, FRAMES), cut, FRAMES * TICKS // FPS)
+    edit = {"type": "actions.apply", "expected_revision": 1, "actions": [action]}
     export = {"type": "export.video", "expected_revision": 2, "path": str(output), "width": 96, "height": 64}
-    requests = [open_project, make_clip, split, {"type": "timeline.inspect"}, export]
+    requests = [open_project, make_clip, edit, {"type": "timeline.inspect"}, export]
     result = subprocess.run([binary], text=True, check=True, capture_output=True,
                             input="".join(json.dumps(envelope(e)) + "\n" for e in requests))
     responses = [json.loads(line) for line in result.stdout.splitlines()]
     assert len(responses) == len(requests) and all("result" in entry for entry in responses), responses
-    left, right = responses[3]["result"]["timeline"]["video"]
-    assert left["source"]["end"] == cut and right["source"]["start"] == cut
+    clips = responses[3]["result"]["timeline"]["video"]
+    if task == "split":
+        left, right = clips
+        assert left["source"]["end"] == cut and right["source"]["start"] == cut
+        frames = FRAMES
+    else:
+        clip, = clips
+        assert clip["source"] == action["source"]
+        frames = action["source"]["end"] - action["source"]["start"]
     metadata = command(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,nb_frames",
                         "-of", "json", str(output)])
     video, audio = json.loads(metadata)["streams"]
-    assert video["codec_type"] == "video" and int(video["nb_frames"]) == FRAMES
+    assert video["codec_type"] == "video" and int(video["nb_frames"]) == frames
     assert audio["codec_type"] == "audio"
     return action
 
@@ -95,16 +110,18 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--vecp", required=True, type=Path)
     parser.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
+    parser.add_argument("--task", choices=TASKS, default="split")
     args = parser.parse_args()
     output = args.out.resolve(strict=True)
     if any(output.iterdir()):
         parser.error("--out must be an empty directory")
 
-    train_log, _ = generate_examples(output / "training", "train", 18, random.Random(131))
-    validation_log, _ = generate_examples(output / "validation", "validation", 6, random.Random(166))
-    test_log, test = generate_examples(output / "test", "test", 6, random.Random(493))
+    train_log, _ = generate_examples(output / "training", "train", 18, random.Random(131), args.task)
+    validation_log, _ = generate_examples(output / "validation", "validation", 6, random.Random(166), args.task)
+    test_log, test = generate_examples(output / "test", "test", 6, random.Random(493), args.task)
     checkpoint = output / "cut-policy.pt"
-    summary = train([train_log], [validation_log], checkpoint, epochs=8, seed=2026, semantic=args.vision == "dinov2")
+    summary = train([train_log], [validation_log], checkpoint, epochs=8, seed=2026,
+                    semantic=args.vision == "dinov2", task=args.task)
     predictions = []
     for movie, cut in test:
         actual = suggest(checkpoint, Segment(movie, Fraction(FPS), 0, FRAMES))
@@ -113,7 +130,7 @@ def main():
     assert held_out["within_two_frames"] >= 5 / 6, (predictions, held_out)
     assert held_out["mean_error_frames"] < held_out["midpoint_mean_error_frames"], held_out
     action = export_with_policy(args.vecp.resolve(strict=True), test[0][0], predictions[0]["prediction_frame"],
-                                output / "output.mp4")
+                                output / "output.mp4", args.task)
     report = {"checkpoint": str(checkpoint), "fps": FPS, "frames": FRAMES, **summary, "test": held_out,
               "predictions": predictions, "executed_action": action,
               "long_clip_test": verify_long_clip(checkpoint, output)}

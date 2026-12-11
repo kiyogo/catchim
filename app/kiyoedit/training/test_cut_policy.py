@@ -4,7 +4,7 @@ from fractions import Fraction
 import tempfile
 import unittest
 
-from cut_policy import Segment, frames_at, fps_ratio, read_labels, validate_partitions, windows
+from cut_policy import Segment, edit_action, frames_at, fps_ratio, read_labels, validate_partitions, windows
 from vision import boundary_pairs
 
 
@@ -53,6 +53,24 @@ class DatasetTests(unittest.TestCase):
             validate_partitions(train, valid)
         other.write_bytes(b"different bytes")
         validate_partitions(train, valid)
+
+    def test_mixed_split_and_trim_sessions_select_the_requested_label(self):
+        before = {"source_in_ticks": 16016, "duration_ticks": 120120}
+        head = {**self.sample, "schema": "kiyoedit.trim/1", "operation": "trim", "event_id": "head",
+                "before": before, "after": {"source_in_ticks": 44044, "duration_ticks": 92092}}
+        tail = {**head, "event_id": "tail", "after": {**before, "duration_ticks": 68068}}
+        extension = {**head, "event_id": "extension", "after": {**before, "duration_ticks": 200200}}
+        history = [{**head, "operation": "undo"}, {**head, "operation": "redo"}]
+        journal = self.log("combined", [self.sample, head, tail, extension, *history])
+        self.assertEqual([sample.cut for sample in read_labels([journal])], [10])
+        self.assertEqual([sample.cut for sample in read_labels([journal], "trim-start")], [7])
+        self.assertEqual([sample.cut for sample in read_labels([journal], "trim-end")], [17])
+
+    def test_trim_emits_absolute_source_frames_inside_native_off_grid_clip(self):
+        fps = Fraction(30000, 1001)
+        segment = Segment(self.source, fps, 20_000, 30)
+        self.assertEqual(edit_action("trim-start", "clip", segment, 7, 120_120)["source"], {"start": 12, "end": 34})
+        self.assertEqual(edit_action("trim-end", "clip", segment, 17, 120_120)["source"], {"start": 5, "end": 22})
 
 
 class VisionTests(unittest.TestCase):

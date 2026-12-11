@@ -62,6 +62,7 @@ public:
     bool moveClip(const core::ClipId& clipId, const core::TrackId& targetTrackId, core::TimelineTime targetTime);
     bool trimClipStart(const core::ClipId& clipId, core::TimelineTime newStartTime);
     bool trimClipEnd(const core::ClipId& clipId, core::TimelineTime newDuration);
+    bool trimClipSource(const core::ClipId& clipId, core::TimelineTime sourceIn, core::TimelineTime sourceOut);
     bool splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,
                    std::optional<core::ClipId> rightId = std::nullopt);
     bool splitManualClip(const core::ClipId& clipId, core::TimelineTime splitTime);

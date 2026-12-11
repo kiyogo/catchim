@@ -36,7 +36,7 @@ bool validRate(core::FrameRate rate) {
            rate.numerator <= 1'000'000 && rate.numerator <= 240LL * rate.denominator;
 }
 
-// Round the absolute offset from the clip start once. Splitting the quotient
+// Round a frame position to ticks once. Splitting the quotient
 // and remainder keeps valid VECP values within int64 on all desktop compilers.
 std::int64_t offsetTicks(std::uint64_t frames, core::FrameRate rate) {
     const auto count = static_cast<std::int64_t>(frames);
@@ -115,7 +115,7 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     if (type == "capabilities" && fields(request, {"type"})) {
         return reply("result", {{"backend", "catchim.desktop"},
                                 {"requests", {"capabilities", "timeline.inspect", "actions.apply"}},
-                                {"actions", {"timeline.split"}}, {"max_batch", 1},
+                                {"actions", {"timeline.split", "timeline.trim"}}, {"max_batch", 1},
                                 {"max_line_bytes", maxRequestBytes}});
     }
     const auto* timeline = engine_.activeTimeline();
@@ -132,27 +132,52 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     if (!canEdit) return error("editor_busy", "Finish the native gesture or dialog before editing");
     const auto& actions = request["actions"];
-    if (actions.size() != 1) return error("invalid_action", "Desktop accepts one split per batch");
+    if (actions.size() != 1) return error("invalid_action", "Desktop accepts one action per batch");
     const auto& action = actions.front();
-    if (!fields(action, {"type", "clip", "at", "right"}) || action["type"] != "timeline.split" ||
-        !action["clip"].is_string() || !action["right"].is_string() || !action["at"].is_number_unsigned()) {
-        return actionError("invalid_action", "Expected timeline.split with clip, at and right");
+    if (!action.is_object() || !action.contains("type") || !action.contains("clip") ||
+        !action["clip"].is_string()) {
+        return actionError("invalid_action", "Expected timeline.split or timeline.trim with a clip ID");
     }
 
     const core::ClipId id(action["clip"].get<std::string>());
-    const core::ClipId right(action["right"].get<std::string>());
-    const auto at = action["at"].get<std::uint64_t>();
-    if (!validId(right.str()) || at == 0 || at > maxFrames) {
-        return actionError("invalid_action", "Use a fresh VECP right ID and a positive frame offset");
-    }
-    const auto* track = timeline->findTrackContainingClip(id);
-    if (!track) return actionError("not_found", "The clip is absent from the active scene");
-    const auto* clip = track->findClip(id);
-    if (!isPlainVideo(*clip) || timeline->findClip(right)) {
-        return actionError("invalid_action", "Split requires forward 1x video without keyframes and an unused right ID");
+    const auto* clip = timeline->findClip(id);
+    if (!clip) return actionError("not_found", "The clip is absent from the active scene");
+    if (!isPlainVideo(*clip)) {
+        return actionError("invalid_action", "Timeline edits require forward 1x video without keyframes");
     }
     const auto rate = engine_.project().settings().fps;
     if (!validRate(rate)) return error("invalid_timebase", "Project FPS is outside the VECP range");
+
+    if (action["type"] == "timeline.trim") {
+        if (!fields(action, {"type", "clip", "source"}) || !fields(action["source"], {"start", "end"}) ||
+            !action["source"]["start"].is_number_unsigned() || !action["source"]["end"].is_number_unsigned()) {
+            return actionError("invalid_action", "Expected timeline.trim with source start and end frames");
+        }
+        const auto from = action["source"]["start"].get<std::uint64_t>();
+        const auto to = action["source"]["end"].get<std::uint64_t>();
+        if (from >= to || to > maxFrames) {
+            return actionError("invalid_action", "Trim source range must be nonempty and within the frame limit");
+        }
+        const auto sourceIn = TimelineTime::fromTicks(offsetTicks(from, rate));
+        const auto sourceOut = TimelineTime::fromTicks(offsetTicks(to, rate));
+        if (!engine_.trimClipSource(id, sourceIn, sourceOut)) {
+            return actionError("invalid_action", "Desktop trim must shorten the source range within native edit constraints");
+        }
+        const auto* trimmed = timeline->findClip(id);
+        return reply("result", {{"clip", id.str()}, {"start_ticks", trimmed->startTime().ticks()},
+                                {"duration_ticks", trimmed->duration().ticks()},
+                                {"source_in_ticks", trimmed->trimStart().ticks()}});
+    }
+
+    if (action["type"] != "timeline.split" || !fields(action, {"type", "clip", "at", "right"}) ||
+        !action["right"].is_string() || !action["at"].is_number_unsigned()) {
+        return actionError("invalid_action", "Expected timeline.split with clip, at and right");
+    }
+    const core::ClipId right(action["right"].get<std::string>());
+    const auto at = action["at"].get<std::uint64_t>();
+    if (!validId(right.str()) || timeline->findClip(right) || at == 0 || at > maxFrames) {
+        return actionError("invalid_action", "Use a fresh VECP right ID and a positive frame offset");
+    }
     const auto offset = offsetTicks(at, rate);
     if (offset >= clip->duration().ticks() ||
         clip->startTime().ticks() > std::numeric_limits<std::int64_t>::max() - clip->duration().ticks() ||

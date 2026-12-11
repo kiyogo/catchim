@@ -901,8 +901,16 @@ void TimelineTracksWidget::mouseMoveEvent(QMouseEvent* event) {
 void TimelineTracksWidget::mouseReleaseEvent(QMouseEvent* event) {
     snapIndicatorX_ = -1;
     if (dragMode_ != DragMode::None) {
-        if(dragEdited_&&dragSnapshot_&&dragTimeline_==engine_.activeTimeline())
-            engine_.history().execute(std::make_unique<editor::TracksSnapshotCommand>(*dragTimeline_,std::move(*dragSnapshot_),dragTimeline_->createSnapshot(),"Timeline gesture"));
+        if (dragEdited_ && dragSnapshot_ && dragTimeline_ == engine_.activeTimeline()) {
+            auto after = dragTimeline_->createSnapshot();
+            if (dragMode_ == DragMode::TrimmingStart || dragMode_ == DragMode::TrimmingEnd) {
+                engine_.history().execute(std::make_unique<editor::ManualTrimCommand>(
+                    *dragTimeline_, std::move(*dragSnapshot_), std::move(after), activeClipId_));
+            } else {
+                engine_.history().execute(std::make_unique<editor::TracksSnapshotCommand>(
+                    *dragTimeline_, std::move(*dragSnapshot_), std::move(after), "Timeline gesture"));
+            }
+        }
         dragSnapshot_.reset();dragTimeline_=nullptr;dragEdited_=false;
         rollEditState_.reset();
         dragMode_ = DragMode::None;

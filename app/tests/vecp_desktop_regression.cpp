@@ -19,6 +19,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using nlohmann::json;
@@ -118,7 +119,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split"}), "incorrect capability discovery");
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim"}), "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
     const auto revision = before.at("revision").get<std::uint64_t>();
@@ -196,6 +197,66 @@ void run() {
             undo["event_id"] == label["event_id"] && undo["operation"] == "undo" &&
             redo["event_id"] == label["event_id"] && redo["operation"] == "redo",
             "training journal does not reflect the manual split and its history");
+
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    const core::ClipId neighbor("neighbor");
+    require(engine.addClip(timeline->mainTrack().id(),
+                           editor::Clip(neighbor, editor::ClipType::Video, "Next", start + duration, offset)),
+            "could not place a neighbor for non-ripple trim");
+    const auto beforeTrim = observation();
+    const auto trimRevision = beforeTrim.at("revision").get<std::uint64_t>();
+    const auto historyBeforeTrim = engine.history().undoIndex();
+    auto sendTrim = [&](std::uint64_t expected, int begin, int end) {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", expected}, {"actions", json::array({
+            {{"type", "timeline.trim"}, {"clip", id.str()}, {"source", {{"start", begin}, {"end", end}}}}
+        })}});
+    };
+    require(sendTrim(trimRevision, 0, 28)["error"]["code"] == "invalid_action" &&
+            sendTrim(trimRevision, 8, 8)["error"]["code"] == "invalid_action" &&
+            engine.history().undoIndex() == historyBeforeTrim && observation() == beforeTrim,
+            "invalid trim changed the project");
+    const auto trimmed = sendTrim(trimRevision, 8, 28);
+    require(trimmed.contains("result") && trimmed["result"]["start_ticks"] == 24032 &&
+            trimmed["result"]["source_in_ticks"] == 32032 && trimmed["result"]["duration_ticks"] == 80080 &&
+            timeline->findClip(neighbor)->startTime() == start + duration &&
+            engine.history().undoIndex() == historyBeforeTrim + 1,
+            "both trim edges must be one native edit that preserves the neighbor's placement");
+    require(sendTrim(trimRevision, 9, 22)["error"]["code"] == "revision_conflict", "accepted a stale trim");
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(observation()["result"] == beforeTrim["result"], "Undo did not restore both trim edges");
+    require(engine.redo() && timeline->findClip(id)->trimStart().ticks() == 32032, "native trim redo failed");
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+
+    engine.setSnappingEnabled(false);
+    const int y = ui::Metrics::timelineContentTopPadding + ui::Metrics::trackHeightVideo / 2;
+    const QPoint edge(tracks->viewportXAtTime(start) + 1, y);
+    const QPoint moved(tracks->viewportXAtTime(start + offset), y);
+    QMouseEvent grabEdge(QEvent::MouseButtonPress, edge, tracks->mapToGlobal(edge),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent moveEdge(QEvent::MouseMove, moved, tracks->mapToGlobal(moved),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent dropEdge(QEvent::MouseButtonRelease, moved, tracks->mapToGlobal(moved),
+                         Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(tracks, &grabEdge);
+    QApplication::sendEvent(tracks, &moveEdge);
+    QApplication::sendEvent(tracks, &dropEdge);
+    const auto draggedSourceIn = timeline->findClip(id)->trimStart();
+    require(draggedSourceIn > sourceIn && timeline->findClip(id)->endTime() == start + duration,
+            "manual trim gesture did not preserve the right edge");
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(engine.redo() && timeline->findClip(id)->trimStart() == draggedSourceIn, "manual trim history failed");
+    require(captured.seek(0), "could not reread gesture labels");
+    std::vector<json> trimEvents;
+    while (!captured.atEnd()) {
+        const auto event = json::parse(captured.readLine().toStdString());
+        if (event["schema"] == "kiyoedit.trim/1") trimEvents.push_back(event);
+    }
+    require(trimEvents.size() == 3 && trimEvents[0]["operation"] == "trim" &&
+            trimEvents[0]["before"]["source_in_ticks"] == sourceIn.ticks() &&
+            trimEvents[0]["after"]["source_in_ticks"] == draggedSourceIn.ticks() &&
+            trimEvents[1]["operation"] == "undo" && trimEvents[1]["event_id"] == trimEvents[0]["event_id"] &&
+            trimEvents[2]["operation"] == "redo" && trimEvents[2]["event_id"] == trimEvents[0]["event_id"],
+            "only the manual mouse trim and its history should become training labels");
 }
 void runModel(const QString& python, const QString& policy, const QString& evaluation) {
     QFile evaluationFile(evaluation);
@@ -236,14 +297,31 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
         throw std::runtime_error(process.readAllStandardError().toStdString());
     }
     const auto result = json::parse(process.readAllStandardOutput().toStdString());
-    const auto right = core::ClipId(result.at("action").at("right").get<std::string>());
-    const auto* rightClip = timeline->findClip(right);
-    require(rightClip && rightClip->startTime() == expected && timeline->findClip(id)->duration() == expected,
-            "model split did not reach the native timeline");
-    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
-    require(!timeline->findClip(right) && timeline->findClip(id)->duration() == duration,
-            "native Undo did not revert the model split");
-    std::cout << "Trained model split held-out media through the Qt socket at frame "
+    const auto& action = result.at("action");
+    const auto type = action.at("type").get<std::string>();
+    const auto& expectedAction = sample.at("executed_action");
+    require(action.at("type") == expectedAction.at("type"), "checkpoint emitted a different editing action");
+    if (type == "timeline.split") {
+        const core::ClipId right(action.at("right").get<std::string>());
+        const auto* rightClip = timeline->findClip(right);
+        require(rightClip && rightClip->startTime() == expected && timeline->findClip(id)->duration() == expected,
+                "model split did not reach the native timeline");
+        pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+        require(!timeline->findClip(right), "native Undo did not remove the model's right clip");
+    } else {
+        require(type == "timeline.trim" && action.at("source") == expectedAction.at("source"),
+                "model emitted a different trim range");
+        const auto& source = action.at("source");
+        const auto sourceIn = TimelineTime::fromTicks(source.at("start").get<int>() * core::TICKS_PER_SECOND / fps);
+        const auto sourceOut = TimelineTime::fromTicks(source.at("end").get<int>() * core::TICKS_PER_SECOND / fps);
+        const auto* trimmed = timeline->findClip(id);
+        require(trimmed && trimmed->startTime() == sourceIn && trimmed->trimStart() == sourceIn &&
+                trimmed->duration() == sourceOut - sourceIn, "model trim did not reach the native timeline");
+        pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    }
+    require(timeline->findClip(id)->duration() == duration && timeline->findClip(id)->trimStart().ticks() == 0,
+            "native Undo did not restore the model-edited clip");
+    std::cout << "Trained model applied " << type << " on held-out media through the Qt socket at frame "
               << heldOut.at("prediction_frame") << '\n';
 }
 } // namespace
@@ -254,7 +332,7 @@ int main(int argc, char* argv[]) {
         run();
         if (argc == 4) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
                                 QString::fromLocal8Bit(argv[3]));
-        std::cout << "VECP local socket, native timeline, Split and Undo verified\n";
+        std::cout << "VECP local socket, native Split, Trim and Undo verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

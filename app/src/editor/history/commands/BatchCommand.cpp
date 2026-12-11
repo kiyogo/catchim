@@ -1,4 +1,5 @@
 #include "BatchCommand.h"
+#include "core/utils/UuidGenerator.h"
 
 namespace catchim::editor {
 
@@ -73,5 +74,11 @@ bool TracksSnapshotCommand::undo() {
     timeline_.restoreSnapshot(before_);
     return true;
 }
+
+ManualTrimCommand::ManualTrimCommand(Timeline& timeline, TimelineTracksSnapshot before,
+                                     TimelineTracksSnapshot after, core::ClipId clip)
+    : TracksSnapshotCommand(timeline, std::move(before), std::move(after), "Timeline gesture"),
+      clip_(std::move(clip)),
+      eventId_(core::UuidGenerator::generateUUID()) {}
 
 } // namespace catchim::editor

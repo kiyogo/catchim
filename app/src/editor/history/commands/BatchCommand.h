@@ -55,6 +55,7 @@ public:
     bool undo() override;
     std::string name() const override { return name_; }
 
+    const Timeline& timeline() const noexcept { return timeline_; }
     const TimelineTracksSnapshot& beforeSnapshot() const noexcept { return before_; }
     const TimelineTracksSnapshot& afterSnapshot() const noexcept { return after_; }
 
@@ -63,6 +64,19 @@ private:
     TimelineTracksSnapshot before_;
     TimelineTracksSnapshot after_;
     std::string name_;
+};
+
+// A completed edge gesture uses the same snapshots and undo as other gestures.
+class ManualTrimCommand final : public TracksSnapshotCommand {
+public:
+    ManualTrimCommand(Timeline& timeline, TimelineTracksSnapshot before,
+                      TimelineTracksSnapshot after, core::ClipId clip);
+    const core::ClipId& clip() const noexcept { return clip_; }
+    const std::string& eventId() const noexcept { return eventId_; }
+
+private:
+    core::ClipId clip_;
+    std::string eventId_;
 };
 
 } // namespace catchim::editor

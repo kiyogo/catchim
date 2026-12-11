@@ -26,6 +26,8 @@ MAX_FRAMES = 1200
 MAX_SECONDS = 30
 FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 CHECKPOINT = "kiyoedit.cut-policy/1"
+TASKS = ("split", "trim-start", "trim-end")
+SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim"}
 
 
 @dataclass(frozen=True)
@@ -64,7 +66,48 @@ def frames_at(ticks, fps):
     return nearest(integer(ticks) * fps / TICKS)
 
 
-def read_labels(paths):
+def example_for(event, task):
+    if event["operation"] == "split":
+        if task != "split":
+            return None
+        start = integer(event["source_in_ticks"])
+        duration = integer(event["duration_ticks"])
+        offset = integer(event["cut_offset_ticks"])
+    else:
+        if task == "split":
+            return None
+        before, after = event["before"], event["after"]
+        start = integer(before["source_in_ticks"])
+        duration = integer(before["duration_ticks"])
+        new_start = integer(after["source_in_ticks"])
+        new_duration = integer(after["duration_ticks"])
+        old_end, new_end = start + duration, new_start + new_duration
+        if start < 0 or new_start < 0 or min(duration, new_duration) <= 0:
+            raise ValueError("Invalid trim intervals")
+        # Extension needs surrounding source that is absent from the observed clip.
+        if task == "trim-start" and start < new_start < old_end and new_end == old_end:
+            offset = new_start - start
+        elif task == "trim-end" and new_start == start and start < new_end < old_end:
+            offset = new_duration
+        else:
+            return None
+    rate = event["fps"]
+    fps = fps_ratio(rate["numerator"], rate["denominator"])
+    project = event["project"]
+    if not isinstance(project, str) or not project:
+        raise ValueError("Invalid project ID")
+    if not 0 < offset < duration or start < 0:
+        raise ValueError("Cut leaves the recorded clip")
+    frames, cut = frames_at(duration, fps), frames_at(offset, fps)
+    if not 0 < cut < frames:
+        raise ValueError("Cut rounds outside the clip at the recorded frame rate")
+    media = Path(event["path"])
+    if not media.is_absolute():
+        raise ValueError("Expected an absolute media path")
+    return Example(Segment(media, fps, start, frames), project, cut)
+
+
+def read_labels(paths, task="split"):
     applied = []
     for path in paths:
         records = {}
@@ -73,45 +116,30 @@ def read_labels(paths):
             for line_number, line in enumerate(stream, 1):
                 try:
                     event = json.loads(line)
-                    if event["schema"] != "kiyoedit.split/1":
+                    schema = event["schema"]
+                    if schema not in SCHEMA_ACTIONS:
                         raise ValueError("Unsupported recorder schema")
-                    key = event["event_id"]
-                    if not isinstance(key, str) or not key:
+                    event_id = event["event_id"]
+                    if not isinstance(event_id, str) or not event_id:
                         raise ValueError("Invalid event ID")
-                    match event["operation"]:
-                        case "split":
-                            if key in records:
-                                raise ValueError("Duplicate split ID")
-                            rate = event["fps"]
-                            fps = fps_ratio(rate["numerator"], rate["denominator"])
-                            start = integer(event["source_in_ticks"])
-                            duration = integer(event["duration_ticks"])
-                            offset = integer(event["cut_offset_ticks"])
-                            project = event["project"]
-                            if not isinstance(project, str) or not project:
-                                raise ValueError("Invalid project ID")
-                            if not 0 < offset < duration or start < 0:
-                                raise ValueError("Split leaves the recorded clip")
-                            frames = frames_at(duration, fps)
-                            cut = frames_at(offset, fps)
-                            if not 0 < cut < frames:
-                                raise ValueError("Split rounds outside the clip at the recorded frame rate")
-                            media = Path(event["path"])
-                            if not media.is_absolute():
-                                raise ValueError("Expected an absolute media path")
-                            records[key] = Example(Segment(media, fps, start, frames), project, cut)
-                            enabled.add(key)
-                        case "undo" if key in enabled:
-                            enabled.remove(key)
-                        case "redo" if key in records and key not in enabled:
-                            enabled.add(key)
-                        case _:
-                            raise ValueError("Invalid undo, redo or operation")
+                    key = (schema, event_id)
+                    operation = event["operation"]
+                    if operation == SCHEMA_ACTIONS[schema]:
+                        if key in records:
+                            raise ValueError("Duplicate edit ID")
+                        records[key] = example_for(event, task)
+                        enabled.add(key)
+                    elif operation == "undo" and key in enabled:
+                        enabled.remove(key)
+                    elif operation == "redo" and key in records and key not in enabled:
+                        enabled.add(key)
+                    else:
+                        raise ValueError("Invalid undo, redo or operation")
                 except (KeyError, TypeError, ValueError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error
-        applied.extend(example for key, example in records.items() if key in enabled)
+        applied.extend(example for key, example in records.items() if key in enabled and example is not None)
     if not applied:
-        raise ValueError("No active recorded splits")
+        raise ValueError(f"No active recorded edits for {task}")
     return applied
 
 
@@ -285,13 +313,13 @@ def evaluate(model, paths):
     return measure(comparisons)
 
 
-def train(train_logs, valid_logs, output, epochs, seed, semantic=False):
+def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split"):
     if output.exists():
         raise ValueError("Checkpoint path already exists")
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     generator = torch.Generator().manual_seed(seed)
-    training, validation = read_labels(train_logs), read_labels(valid_logs)
+    training, validation = read_labels(train_logs, task), read_labels(valid_logs, task)
     seen = validate_partitions(training, validation)
     model = CutPolicy(semantic)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
@@ -315,7 +343,7 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False):
             metrics = evaluate(model, val_paths)
             print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(train_paths), **metrics}), flush=True)
             if best is None or metrics["mean_error_frames"] < best["validation"]["mean_error_frames"]:
-                best = {"schema": CHECKPOINT, "vision": vision.NAME if semantic else "rgb",
+                best = {"schema": CHECKPOINT, "task": task, "vision": vision.NAME if semantic else "rgb",
                         "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
                         "train_clips": len(train_paths), "seed": seed, "seen": seen}
@@ -334,6 +362,8 @@ def load_model(checkpoint):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state["schema"] != CHECKPOINT:
         raise ValueError("Unsupported KiyoEdit checkpoint")
+    if state.get("task", "split") not in TASKS:
+        raise ValueError("Unsupported editing task in the checkpoint")
     backbone = state.get("vision", "rgb")
     if backbone not in ("rgb", vision.NAME):
         raise ValueError("Unsupported vision backbone in the checkpoint")
@@ -382,7 +412,7 @@ def rank_segment(model, segment):
 
 def test_checkpoint(checkpoint, test_logs):
     model, state = load_model(checkpoint)
-    test = read_labels(test_logs)
+    test = read_labels(test_logs, state.get("task", "split"))
     require_disjoint(state["seen"], identity(test, {}))
     comparisons = []
     for example in test:
@@ -438,6 +468,31 @@ def split_action(clip, cut):
     return {"type": "timeline.split", "clip": clip, "at": cut, "right": "kiyo-" + uuid.uuid4().hex}
 
 
+def edit_action(task, clip, segment, cut, duration_ticks):
+    if task == "split":
+        return split_action(clip, cut)
+
+    fps = segment.fps
+    source_in = segment.start_ticks
+    source_out = source_in + duration_ticks
+    start_frame = frames_at(source_in, fps)
+    end_frame = frames_at(source_out, fps)
+    # Keep the unedited edge within the original range even if the source was
+    # placed off-frame in the native editor.
+    if nearest(start_frame * TICKS / fps) < source_in:
+        start_frame += 1
+    if nearest(end_frame * TICKS / fps) > source_out:
+        end_frame -= 1
+    boundary = frames_at(source_in + nearest(cut * TICKS / fps), fps)
+    if task == "trim-start":
+        start_frame = max(start_frame, boundary)
+    else:
+        end_frame = min(end_frame, boundary)
+    if start_frame >= end_frame:
+        raise ValueError("The predicted trim leaves no whole frame in the selected clip")
+    return {"type": "timeline.trim", "clip": clip, "source": {"start": start_frame, "end": end_frame}}
+
+
 def apply_desktop(checkpoint, address, clip_id):
     with DesktopClient(address) as client:
         observation = client.request({"type": "timeline.inspect"})
@@ -454,8 +509,9 @@ def apply_desktop(checkpoint, address, clip_id):
         start, duration = clip["source_in_ticks"], clip["duration_ticks"]
         # The core validates strict interior again after checking the observed revision.
         segment = Segment(Path(media), fps, start, frames_at(duration, fps))
-        at = suggest(checkpoint, segment)
-        action = split_action(clip_id, at)
+        model, state = load_model(checkpoint)
+        at, _ = rank_segment(model, segment)
+        action = edit_action(state.get("task", "split"), clip_id, segment, at, duration)
         response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
                                    "actions": [action]})
         return {"action": action, "response": response}
@@ -472,10 +528,11 @@ def main():
     train_args.add_argument("--epochs", type=int, default=8)
     train_args.add_argument("--seed", type=int, default=2026)
     train_args.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
+    train_args.add_argument("--task", choices=TASKS, default="split")
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
-    apply = commands.add_parser("apply", help="Apply one inferred split to the native editor on Unix")
+    apply = commands.add_parser("apply", help="Apply one inferred edit to the native editor on Unix")
     apply.add_argument("--checkpoint", type=Path, required=True)
     apply.add_argument("--socket", required=True)
     apply.add_argument("--clip", required=True)
@@ -484,7 +541,8 @@ def main():
         if args.command == "train":
             if args.epochs < 1:
                 raise ValueError("--epochs must be positive")
-            result = train(args.train, args.validation, args.output, args.epochs, args.seed, semantic=args.vision == "dinov2")
+            result = train(args.train, args.validation, args.output, args.epochs, args.seed,
+                           semantic=args.vision == "dinov2", task=args.task)
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         else:
