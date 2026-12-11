@@ -43,7 +43,9 @@ Launch `Catchim --vecp`, select clips on the timeline, and use the socket announ
 
 Repeat `--clip CLIP_ID` to choose clips by ID, or pass `--scene` to analyze the supported video clips in the active scene. Scene summaries include reasons for skipped video clips, including locked tracks, unavailable sources or unsupported clip settings. Add `--export /new/path/edit.mp4` to export the native scene at the batch revision, including a scene where all decisions were Keep. The client uses the current canvas dimensions by default. Use `--export-size 1280 720` to set the output dimensions explicitly.
 
-The client loads the checkpoint once and resolves each clip and source from the initial observation. It plans the entire group, then submits all Split and Trim actions in one VECP transaction at the observed revision. Keep leaves that clip intact. An intervening timeline edit yields a revision conflict. One native Undo restores the entire batch. Trim preserves the placement of other clips. If the untouched edge is off the frame grid, it rounds inward to keep the emitted range inside the clip.
+The client loads the checkpoint once and resolves each clip and source from the initial observation. It plans the entire group, then submits all Split and Trim actions in one VECP transaction at the observed revision. Keep retains the full source range of that clip. An intervening timeline edit yields a revision conflict. One native Undo restores the entire batch. Trim preserves the placement of other clips. If the untouched edge is off the frame grid, it rounds inward to keep the emitted range inside the clip.
+
+Add `--close-gaps` to compact the active scene after those decisions in the same Undo step. This scene-wide operation removes intervals with no clips on any track. Existing empty intervals are included. Sound beds and overlays keep the intervals they cover, and the operation rolls back if a locked clip would move. The response includes the removed time in ticks.
 
 ## Add pretrained visual context
 
@@ -104,4 +106,4 @@ After building the native Qt regression target, the same checkpoint can drive a 
   ~/.venvs/kiyoedit/bin/python "$PWD/cut_policy.py" /path/to/evaluation.json /existing/empty/native-exports
 ```
 
-The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision and `scene.mp4` for the combined edit into that directory. With a single-task report, pass a new MP4 path instead.
+The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision, `scene.mp4` for the combined edit, and `scene-compacted.mp4` after gap closure. With a single-task report, pass a new MP4 path instead.

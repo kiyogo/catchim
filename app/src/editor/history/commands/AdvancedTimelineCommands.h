@@ -7,6 +7,7 @@
 #include "core/time/TimelineTime.h"
 #include <memory>
 #include <optional>
+#include <unordered_map>
 
 namespace catchim::editor {
 
@@ -86,6 +87,29 @@ private:
     std::optional<Clip> m_deletedClip;
     core::TimelineTime m_deletedStartTime{0};
     core::TimelineTime m_deletedDuration{0};
+};
+
+class CloseTimelineGapsCommand : public EditorCommand {
+public:
+    explicit CloseTimelineGapsCommand(Timeline& timeline, bool allowNoChange = false)
+        : timeline_(timeline), allowNoChange_(allowNoChange) {}
+
+    bool execute() override;
+    bool undo() override;
+    std::string name() const override { return "Close Empty Timeline Gaps"; }
+    std::optional<core::TimelineTime> removedDuration() const noexcept { return removed_; }
+
+private:
+    struct BookmarkTiming {
+        core::TimelineTime start;
+        std::optional<core::TimelineTime> duration;
+    };
+
+    Timeline& timeline_;
+    bool allowNoChange_;
+    std::optional<core::TimelineTime> removed_;
+    std::unordered_map<core::ClipId, core::TimelineTime> clipStarts_;
+    std::unordered_map<core::BookmarkId, BookmarkTiming> bookmarkTimings_;
 };
 
 } // namespace catchim::editor

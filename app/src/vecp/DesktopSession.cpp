@@ -1,6 +1,7 @@
 #include "DesktopSession.h"
 
 #include "editor/EditorEngine.h"
+#include "editor/history/commands/AdvancedTimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
 #include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
@@ -141,7 +142,12 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::F
                                                      clip->startTime() + TimelineTime::fromTicks(offset), right);
 }
 
-json editResult(const editor::Timeline& timeline, const json& action) {
+json editResult(const editor::Timeline& timeline, const json& action,
+                const editor::CloseTimelineGapsCommand* closeGaps) {
+    if (action["type"] == "timeline.close_gaps") {
+        return {{"removed_ticks", closeGaps->removedDuration()->ticks()},
+                {"duration_ticks", timeline.totalDuration().ticks()}};
+    }
     if (action["type"] == "timeline.split") {
         return {{"left", action["clip"]}, {"right", action["right"]}};
     }
@@ -196,7 +202,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
-                                {"actions", {"timeline.split", "timeline.trim"}}, {"max_batch", maxBatch},
+                                {"actions", {"timeline.split", "timeline.trim", "timeline.close_gaps"}}, {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
     auto* timeline = engine_.activeTimeline();
@@ -242,8 +248,19 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
 
     std::unordered_set<std::string> targets, created;
     auto batch = std::make_unique<editor::BatchCommand>("KiyoEdit Timeline Edits");
+    editor::CloseTimelineGapsCommand* closeGaps = nullptr;
     for (std::size_t index = 0; index < actions.size(); ++index) {
-        auto prepared = prepareEdit(*timeline, actions[index], rate, targets, created);
+        const auto& action = actions[index];
+        if (action.is_object() && action.contains("type") && action["type"] == "timeline.close_gaps") {
+            if (index + 1 != actions.size() || !fields(action, {"type"})) {
+                return actionError(index, "invalid_action", "Close gaps must be the final action and has no parameters");
+            }
+            auto gapEdit = std::make_unique<editor::CloseTimelineGapsCommand>(*timeline, actions.size() > 1);
+            closeGaps = gapEdit.get();
+            batch->addCommand(std::move(gapEdit));
+            continue;
+        }
+        auto prepared = prepareEdit(*timeline, action, rate, targets, created);
         if (const auto* rejected = std::get_if<EditError>(&prepared)) {
             return actionError(index, rejected->code, rejected->message);
         }
@@ -253,12 +270,19 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     auto* pending = batch.get();
     std::unique_ptr<editor::EditorCommand> command = std::move(batch);
     if (!engine_.history().tryExecute(command)) {
+        if (closeGaps && pending->failedAt() + 1 == actions.size()) {
+            if (actions.size() == 1 && closeGaps->removedDuration() == TimelineTime::zero()) {
+                return reply("result", editResult(*timeline, actions.front(), closeGaps));
+            }
+            return actionError(pending->failedAt(), "invalid_action",
+                               "Closing gaps would move a locked clip or the timeline has invalid timing");
+        }
         return actionError(pending->failedAt(), "invalid_action", "The desktop editor rejected the edit");
     }
-    if (actions.size() == 1) return reply("result", editResult(*timeline, actions.front()));
+    if (actions.size() == 1) return reply("result", editResult(*timeline, actions.front(), closeGaps));
 
     auto results = json::array();
-    for (const auto& action : actions) results.push_back(editResult(*timeline, action));
+    for (const auto& action : actions) results.push_back(editResult(*timeline, action, closeGaps));
     return reply("result", {{"actions", std::move(results)}});
 }
 

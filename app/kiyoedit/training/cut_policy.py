@@ -683,7 +683,7 @@ def desktop_targets(timeline, fps, clip_id, scene):
     return targets, skipped
 
 
-def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None, scene=False):
+def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None, scene=False, close_gaps=False):
     if scene and clip_id is not None:
         raise ValueError("Choose the active scene or explicit clip IDs")
     if output is not None:
@@ -694,6 +694,8 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         capabilities = client.request({"type": "capabilities"})["result"]
         if output is not None and "export.video" not in capabilities["requests"]:
             raise ValueError("This desktop build does not advertise native MP4 export")
+        if close_gaps and "timeline.close_gaps" not in capabilities["actions"]:
+            raise ValueError("This desktop build does not advertise timeline gap closure")
         observation = client.request({"type": "timeline.inspect"})
         timeline = observation["result"]
         fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
@@ -718,6 +720,8 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
             decisions.append({"clip": ident, "decision": asdict(decision), "action": action})
 
         actions = [item["action"] for item in decisions if item["action"] is not None]
+        if close_gaps:
+            actions.append({"type": "timeline.close_gaps"})
         revision = observation["revision"]
         if len(decisions) == 1 and not scene:
             result = {"decision": decisions[0]["decision"], "action": decisions[0]["action"]}
@@ -730,6 +734,9 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
                                       limit=capabilities.get("max_line_bytes"))
             revision = response["revision"]
             result["response"] = response
+            if close_gaps:
+                action_result = response["result"]
+                result["close_gaps"] = action_result["actions"][-1] if len(actions) > 1 else action_result
         elif client.request({"type": "timeline.inspect"})["revision"] != revision:
             raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
         result["revision"] = revision
@@ -742,7 +749,7 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
                     timeout=None,
                 )
             except (OSError, ValueError) as error:
-                outcome = "Edits committed" if actions else "Clips kept"
+                outcome = "Edits committed" if revision != observation["revision"] else "Timeline kept"
                 raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
         return result
 
@@ -774,6 +781,7 @@ def main():
     target = apply.add_mutually_exclusive_group()
     target.add_argument("--clip", action="append", help="Use explicit clip IDs instead of the current selection")
     target.add_argument("--scene", action="store_true", help="Run on all supported clips in the active scene")
+    apply.add_argument("--close-gaps", action="store_true", help="Close intervals empty across every track after editing")
     apply.add_argument("--export", type=Path, metavar="NEW_MP4", help="Export the edited native timeline")
     apply.add_argument("--export-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     args = parser.parse_args()
@@ -790,7 +798,8 @@ def main():
         else:
             if args.export_size is not None and args.export is None:
                 raise ValueError("--export-size requires --export")
-            result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size, args.scene)
+            result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size,
+                                   args.scene, args.close_gaps)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"KiyoEdit: {error}\n")

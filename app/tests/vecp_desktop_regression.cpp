@@ -132,7 +132,8 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim"}), "incorrect capability discovery");
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.close_gaps"}),
+            "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
     const auto revision = before.at("revision").get<std::uint64_t>();
@@ -374,6 +375,77 @@ void runBatch() {
     require(QFileInfo(recording).size() == 0, "automatic batch produced manual training labels");
 }
 
+void runGapClosure() {
+    editor::EditorEngine engine;
+    engine.project().settings().fps = {24, 1};
+    auto* timeline = engine.activeTimeline();
+    const auto main = timeline->mainTrack().id();
+    const auto audio = timeline->addTrack(editor::TrackType::Audio, "Music").id();
+    const auto overlay = timeline->addTrack(editor::TrackType::Video, "Overlay").id();
+    const auto add = [&](const auto& track, const char* id, editor::ClipType type, double start, double duration) {
+        require(engine.addClip(track, editor::Clip(core::ClipId(id), type, id,
+                TimelineTime::fromSeconds(start), TimelineTime::fromSeconds(duration))), "could not place gap fixture");
+    };
+    add(main, "a", editor::ClipType::Video, 1, 1.5);
+    add(main, "b", editor::ClipType::Video, 4, 1);
+    add(main, "c", editor::ClipType::Video, 7, 1);
+    add(audio, "music-1", editor::ClipType::Audio, 2, 1);
+    add(audio, "music-2", editor::ClipType::Audio, 4.25, 1.25);
+    add(overlay, "overlay", editor::ClipType::Video, 7.25, .5);
+    timeline->findTrack(audio)->setMuted(true);
+    timeline->findTrack(overlay)->setLocked(true);
+    const auto point = editor::Bookmark{.time = TimelineTime::fromSeconds(3.5), .note = "Gap marker"};
+    const auto range = editor::Bookmark{.time = TimelineTime::fromSeconds(2.5), .note = "Range marker",
+                                        .duration = TimelineTime::fromSeconds(5)};
+    timeline->addBookmark(point);
+    timeline->addBookmark(range);
+    timeline->sortBookmarks();
+
+    media::MediaLibrary library;
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not start gap closure VECP");
+    Client client(server.address());
+    const auto request = [&](json actions) {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", engine.editRevision()},
+                               {"actions", std::move(actions)}});
+    };
+    const auto closeGaps = json{{"type", "timeline.close_gaps"}};
+    const auto split = json{{"type", "timeline.split"}, {"clip", "a"}, {"at", 12}, {"right", "new-right"}};
+    auto state = engine.saveProjectToJson();
+    auto revision = engine.editRevision();
+    auto history = engine.history().undoIndex();
+    require(request(json::array({closeGaps, split}))["error"]["action_index"] == 0,
+            "gap closure was accepted before a clip edit");
+    const auto failed = request(json::array({split, closeGaps}));
+    require(failed["error"]["action_index"] == 1 && engine.saveProjectToJson() == state &&
+            engine.editRevision() == revision && engine.history().undoIndex() == history,
+            "gap closure moved locked clips or left earlier edits applied");
+
+    timeline->findTrack(overlay)->setLocked(false);
+    state = engine.saveProjectToJson();
+    const auto result = request(json::array({closeGaps}));
+    require(result["revision"] == revision + 1 && result["result"]["removed_ticks"] == 420000 &&
+            result["result"]["duration_ticks"] == 540000, "removed space differs from global uncovered intervals");
+    const auto position = [&](const char* id) { return timeline->findClip(core::ClipId(id))->startTime().toSeconds(); };
+    require(position("a") == 0 && position("music-1") == 1 && position("b") == 2 &&
+            position("music-2") == 2.25 && position("c") == 3.5 && position("overlay") == 3.75,
+            "gap closure drifted a video, audio clip or overlay");
+    require(timeline->bookmarks()[0].id == range.id && timeline->bookmarks()[0].time.toSeconds() == 1.5 &&
+            timeline->bookmarks()[0].duration == TimelineTime::fromSeconds(2.5) && timeline->bookmarks()[1].id == point.id &&
+            timeline->bookmarks()[1].time.toSeconds() == 2, "gap closure lost a bookmark or changed its content range");
+
+    const auto compacted = engine.saveProjectToJson();
+    require(engine.undo() && engine.saveProjectToJson() == state && engine.canRedo(),
+            "Undo did not restore clips and bookmarks");
+    require(engine.redo() && engine.saveProjectToJson() == compacted, "Redo did not reproduce the gap closure");
+    revision = engine.editRevision();
+    history = engine.history().undoIndex();
+    const auto noop = request(json::array({closeGaps}));
+    require(noop["result"]["removed_ticks"] == 0 && engine.saveProjectToJson() == compacted &&
+            engine.editRevision() == revision && engine.history().undoIndex() == history,
+            "gap closure changed history on a continuous scene");
+}
+
 json runPolicy(const QString& python, const QStringList& arguments) {
     QProcess process;
     process.start(python, arguments);
@@ -472,7 +544,8 @@ void runModelCase(const QString& python, const QString& policy, const json& samp
     std::cout << '\n';
 }
 
-void runModelBatch(const QString& python, const QString& policy, const json& sample, const QString& output) {
+void runModelBatch(const QString& python, const QString& policy, const json& sample, const QString& output,
+                   bool closeGaps = false) {
     media::MediaLibrary library;
     editor::EditorEngine engine;
     render::RenderEngine renderer(320, 180);
@@ -519,10 +592,11 @@ void runModelBatch(const QString& python, const QString& policy, const json& sam
     QStringList args{policy, "apply", "--scene",
                      "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
                      "--socket", server.address()};
+    if (closeGaps) args << "--close-gaps";
     if (!output.isEmpty()) args << "--export" << output;
     const auto result = runPolicy(python, args);
     require(result.at("revision") == revision + 1 && engine.history().undoIndex() == undoIndex + 1 &&
-            result.at("response").at("result").at("actions").size() == 3,
+            result.at("response").at("result").at("actions").size() == (closeGaps ? 4 : 3),
             "the model's three edits were not committed as one batch");
     const auto& skipped = result.at("skipped");
     require(skipped.size() == 1 && skipped.at(0).at("clip") == "protected" &&
@@ -550,10 +624,22 @@ void runModelBatch(const QString& python, const QString& policy, const json& sam
                     "batch trim did not reach the predicted source range");
         }
     }
+    int removedFrames = 0;
+    if (closeGaps) {
+        removedFrames = cases.at("trim-start").at("prediction_frame").get<int>();
+        require(result.at("close_gaps").at("removed_ticks") == removedFrames * tickPerFrame,
+                "the model's trim left an unexpected empty interval");
+        auto cursor = TimelineTime::zero();
+        for (const auto& clip : timeline->mainTrack().clips()) {
+            require(clip.startTime() == cursor, "the assembled video has a gap");
+            cursor = clip.endTime();
+        }
+    }
     if (!output.isEmpty()) {
         const auto& exported = result.at("export").at("result");
         require(exported.at("source_revision") == revision + 1 && QFileInfo(output).size() > 0 &&
-                exported.at("duration_frames") == frames * 3 + cases.at("trim-end").at("prediction_frame").get<int>(),
+                exported.at("duration_frames") ==
+                    frames * 3 + cases.at("trim-end").at("prediction_frame").get<int>() - removedFrames,
                 "native scene was not exported at the edited revision");
         std::cout << "Trained model exported one edited scene to " << output.toStdString() << '\n';
     }
@@ -578,6 +664,7 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
         runModelCase(python, policy, sample, heldOut, heldOut.at("executed_action"), path);
     }
     runModelBatch(python, policy, sample, output.isEmpty() ? QString{} : QDir(output).filePath("scene.mp4"));
+    runModelBatch(python, policy, sample, output.isEmpty() ? QString{} : QDir(output).filePath("scene-compacted.mp4"), true);
 }
 QByteArray mediaCommand(const char* executable, const QStringList& args) {
     QProcess process;
@@ -746,6 +833,7 @@ int main(int argc, char* argv[]) {
         }
         run();
         runBatch();
+        runGapClosure();
         if (argc == 4 || argc == 5) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
             QString::fromLocal8Bit(argv[3]), argc == 5 ? QString::fromLocal8Bit(argv[4]) : QString{});
         std::cout << "VECP local socket, native Split, Trim and Undo verified\n";
