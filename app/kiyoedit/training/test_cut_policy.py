@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from cut_policy import frames_at, fps_ratio, read_labels, validate_partitions
+from vision import boundary_pairs
 
 
 class DatasetTests(unittest.TestCase):
@@ -51,6 +52,14 @@ class DatasetTests(unittest.TestCase):
             validate_partitions(train, valid)
         other.write_bytes(b"different bytes")
         validate_partitions(train, valid)
+
+
+class VisionTests(unittest.TestCase):
+    def test_context_brackets_each_boundary_when_last_interval_is_short(self):
+        sampled, left, right = boundary_pairs(6, 3)
+        self.assertEqual(sampled.tolist(), [0, 3, 5])
+        self.assertEqual(sampled[left].tolist(), [0, 0, 0, 3, 3])
+        self.assertEqual(sampled[right].tolist(), [3, 3, 3, 5, 5])
 
 
 if __name__ == "__main__":

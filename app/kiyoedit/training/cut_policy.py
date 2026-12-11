@@ -16,6 +16,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+import vision
+
 TICKS = 120_000
 AUDIO_RATE = 8_000
 SIZE = 24
@@ -159,7 +161,7 @@ def frame_limit(fps):
     return min(MAX_FRAMES, int(MAX_SECONDS * fps))
 
 
-def decode(segment):
+def decode(segment, semantic=False):
     if not 2 <= segment.frames <= frame_limit(segment.fps) or segment.start_ticks < 0:
         raise ValueError("Inference window must contain at least 2 frames and fit the model limit")
     location = input_args(segment.path)
@@ -167,14 +169,15 @@ def decode(segment):
     duration = segment.frames / segment.fps
     rate = f"{segment.fps.numerator}/{segment.fps.denominator}"
     ffmpeg = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-filter_threads", "1", "-ss", seek, *location]
+    resolution = vision.SIZE if semantic else SIZE
     raw = command([
-        *ffmpeg, "-map", "0:V:0", "-an", "-vf", f"fps={rate}:start_time=0,scale={SIZE}:{SIZE}:flags=area",
+        *ffmpeg, "-map", "0:V:0", "-an", "-vf", f"fps={rate}:start_time=0,scale={resolution}:{resolution}:flags=area",
         "-frames:v", str(segment.frames), "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24",
         "-f", "rawvideo", "pipe:1",
     ])
-    if len(raw) != segment.frames * SIZE * SIZE * 3:
+    if len(raw) != segment.frames * resolution * resolution * 3:
         raise ValueError(f"Media ended before the requested video range: {segment.path}")
-    video = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, SIZE, SIZE, 3).permute(0, 3, 1, 2)
+    video = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, resolution, resolution, 3).permute(0, 3, 1, 2)
     probe = command(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                      "stream=index", "-of", "csv=p=0", *location])
     audio = torch.zeros((segment.frames, BANDS))
@@ -194,23 +197,32 @@ def decode(segment):
             fft = torch.fft.rfft(framed).abs() / window
             audio = F.adaptive_avg_pool1d(fft[:, None, :], BANDS).squeeze(1)
             audio = torch.log1p(audio * 100)
-    return video, audio
+    if semantic:
+        context = vision.context_deltas(video, stride=max(1, nearest(segment.fps / 4)))
+        video = F.interpolate(video.float(), size=(SIZE, SIZE), mode="area").round().to(torch.uint8)
+    else:
+        context = torch.empty((len(video) - 1, 0))
+    return video, audio, context
 
 
 class CutPolicy(nn.Module):
-    def __init__(self):
+    def __init__(self, semantic=False):
         super().__init__()
+        self.semantic = semantic
         self.vision = nn.Sequential(
             nn.Conv2d(3, 12, 3, padding=1), nn.GELU(), nn.AvgPool2d(3),
             nn.Conv2d(12, 24, 3, padding=1), nn.GELU(), nn.AdaptiveAvgPool2d(2), nn.Flatten(),
         )
         self.audio = nn.Sequential(nn.Linear(BANDS, 16), nn.GELU())
-        self.rank = nn.Sequential(nn.Linear(96 + 16, 32), nn.GELU(), nn.Linear(32, 1))
+        channels = 96 + 16 + (vision.CHANNELS if semantic else 0)
+        self.rank = nn.Sequential(nn.Linear(channels, 32), nn.GELU(), nn.Linear(32, 1))
 
-    def forward(self, frames, audio):
+    def forward(self, frames, audio, context):
         vision = self.vision(frames.float() / 255.0)
         audio = self.audio(audio)
-        delta = torch.cat(((vision[1:] - vision[:-1]).abs(), (audio[1:] - audio[:-1]).abs()), dim=1)
+        delta = torch.cat(
+            ((vision[1:] - vision[:-1]).abs(), (audio[1:] - audio[:-1]).abs(), context), dim=1
+        )
         return self.rank(delta).squeeze(1)
 
 
@@ -226,35 +238,39 @@ def fit_window(example, rng):
     return Example(Segment(segment.path, segment.fps, segment.start_ticks + ticks, limit), example.project, example.cut - start)
 
 
-def prepare(examples, directory, rng):
+def prepare(examples, directory, rng, semantic=False):
     directory.mkdir()
     paths = []
     for index, example in enumerate(examples):
         example = fit_window(example, rng)
-        video, audio = decode(example.segment)
+        features = decode(example.segment, semantic)
         path = directory / f"{index}.pt"
-        torch.save((video, audio, example.cut), path)
+        torch.save((features, example.cut), path)
         paths.append(path)
     return paths
 
 
 @torch.inference_mode()
 def evaluate(model, paths):
-    errors, baselines = [], []
+    errors, baselines, pixel_baselines = [], [], []
     model.eval()
     for path in paths:
-        video, audio, target = torch.load(path, weights_only=True)
-        errors.append(abs(int(model(video, audio).argmax()) + 1 - target))
-        baselines.append(abs(len(video) // 2 - target))
+        features, target = torch.load(path, weights_only=True)
+        errors.append(abs(int(model(*features).argmax()) + 1 - target))
+        baselines.append(abs(len(features[0]) // 2 - target))
+        rgb = features[0].float()
+        pixel_cut = int((rgb[1:] - rgb[:-1]).abs().mean(dim=(1, 2, 3)).argmax()) + 1
+        pixel_baselines.append(abs(pixel_cut - target))
     return {
         "clips": len(errors),
         "mean_error_frames": sum(errors) / len(errors),
         "within_two_frames": sum(error <= 2 for error in errors) / len(errors),
         "midpoint_mean_error_frames": sum(baselines) / len(baselines),
+        "pixel_delta_mean_error_frames": sum(pixel_baselines) / len(pixel_baselines),
     }
 
 
-def train(train_logs, valid_logs, output, epochs, seed):
+def train(train_logs, valid_logs, output, epochs, seed, semantic=False):
     if output.exists():
         raise ValueError("Checkpoint path already exists")
     torch.manual_seed(seed)
@@ -262,21 +278,21 @@ def train(train_logs, valid_logs, output, epochs, seed):
     generator = torch.Generator().manual_seed(seed)
     training, validation = read_labels(train_logs), read_labels(valid_logs)
     seen = validate_partitions(training, validation)
-    model = CutPolicy()
+    model = CutPolicy(semantic)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
     with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp:
         cache = Path(temp)
-        train_paths = prepare(training, cache / "train", generator)
-        val_paths = prepare(validation, cache / "validation", generator)
+        train_paths = prepare(training, cache / "train", generator, semantic)
+        val_paths = prepare(validation, cache / "validation", generator, semantic)
         initial = evaluate(model, val_paths)
         best = None
         for epoch in range(epochs):
             model.train()
             loss_sum = 0.0
             for index in torch.randperm(len(train_paths), generator=generator).tolist():
-                video, audio, cut = torch.load(train_paths[index], weights_only=True)
+                features, cut = torch.load(train_paths[index], weights_only=True)
                 optimizer.zero_grad()
-                logits = model(video, audio)
+                logits = model(*features)
                 loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
                 loss.backward()
                 optimizer.step()
@@ -284,7 +300,8 @@ def train(train_logs, valid_logs, output, epochs, seed):
             metrics = evaluate(model, val_paths)
             print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(train_paths), **metrics}), flush=True)
             if best is None or metrics["mean_error_frames"] < best["validation"]["mean_error_frames"]:
-                best = {"schema": CHECKPOINT, "weights": {key: value.clone() for key, value in model.state_dict().items()},
+                best = {"schema": CHECKPOINT, "vision": vision.NAME if semantic else "rgb",
+                        "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
                         "train_clips": len(train_paths), "seed": seed, "seen": seen}
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".kiyoedit-", delete=False) as file:
@@ -302,7 +319,10 @@ def load_model(checkpoint):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state["schema"] != CHECKPOINT:
         raise ValueError("Unsupported KiyoEdit checkpoint")
-    model = CutPolicy()
+    backbone = state.get("vision", "rgb")
+    if backbone not in ("rgb", vision.NAME):
+        raise ValueError("Unsupported vision backbone in the checkpoint")
+    model = CutPolicy(semantic=backbone == vision.NAME)
     model.load_state_dict(state["weights"])
     model.eval()
     return model, state
@@ -313,15 +333,15 @@ def test_checkpoint(checkpoint, test_logs):
     test = read_labels(test_logs)
     require_disjoint(state["seen"], identity(test, {}))
     with tempfile.TemporaryDirectory(prefix="kiyoedit-test-") as temp:
-        cache = prepare(test, Path(temp) / "test", torch.Generator().manual_seed(state["seed"]))
+        cache = prepare(test, Path(temp) / "test", torch.Generator().manual_seed(state["seed"]), model.semantic)
         return evaluate(model, cache)
 
 
 @torch.inference_mode()
 def suggest(checkpoint, segment):
     model, _ = load_model(checkpoint)
-    video, audio = decode(segment)
-    scores = model(video, audio)
+    features = decode(segment, model.semantic)
+    scores = model(*features)
     if not torch.isfinite(scores).all():
         raise ValueError("Policy generated non-finite scores")
     return int(scores.argmax()) + 1
@@ -397,6 +417,7 @@ def main():
     train_args.add_argument("--output", type=Path, required=True)
     train_args.add_argument("--epochs", type=int, default=8)
     train_args.add_argument("--seed", type=int, default=2026)
+    train_args.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
@@ -409,7 +430,7 @@ def main():
         if args.command == "train":
             if args.epochs < 1:
                 raise ValueError("--epochs must be positive")
-            result = train(args.train, args.validation, args.output, args.epochs, args.seed)
+            result = train(args.train, args.validation, args.output, args.epochs, args.seed, semantic=args.vision == "dinov2")
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         else:

@@ -28,7 +28,7 @@ uv pip install --python ~/.venvs/kiyoedit/bin/python 'torch==2.7.1+cpu' --index-
   --checkpoint /path/to/cut-policy.pt --test /path/to/test.jsonl
 ```
 
-Repeat a dataset flag to load multiple sessions. The trainer rejects projects or identical source bytes shared across datasets. Separating copies of the same footage that were re-encoded is the dataset owner's responsibility. The validation loss and frame error describe the selected window and the recorded cut. The evaluator reports mean absolute error, fraction of predictions within two frames, and a midpoint baseline.
+Repeat a dataset flag to load multiple sessions. The trainer rejects projects or identical source bytes shared across datasets. Separating copies of the same footage that were re-encoded is the dataset owner's responsibility. The validation loss and frame error describe the selected window and the recorded cut. The evaluator reports mean absolute error, fraction of predictions within two frames, and baselines for the midpoint and for adjacent RGB frame differences.
 
 Launch `Catchim --vecp`, get the clip's ID from VECP `timeline.inspect`, and use the socket announced by the app.
 
@@ -39,9 +39,21 @@ Launch `Catchim --vecp`, get the clip's ID from VECP `timeline.inspect`, and use
 
 The client resolves the source from the selected clip's native observation. It submits exactly one split and uses the observed revision, so an intervening UI edit yields a revision conflict. Use the normal Undo shortcut to undo an applied split.
 
+## Add pretrained visual context
+
+Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.
+
+```sh
+uv pip install --python ~/.venvs/kiyoedit/bin/python 'transformers==4.51.3' 'numpy<3' pillow
+~/.venvs/kiyoedit/bin/python cut_policy.py train --vision dinov2 \
+  --train /path/to/train.jsonl --validation /path/to/validation.jsonl --output /new/path/dino-cut-policy.pt
+```
+
+The model loads the pinned Apache-2.0 checkpoint from Hugging Face on first use and caches it locally. Use `HF_HUB_OFFLINE=1` once the weights are cached. The encoder reads 112×112 frames at about four samples per second, supplies context around each candidate boundary, and stays frozen. RGB and audio at the project frame rate supply finer information. Evaluation and apply use the visual encoder recorded by the checkpoint. [DINOv2-small model card](https://huggingface.co/facebook/dinov2-small/tree/ed25f3a31f01632728cabb09d1542f84ab7b0056)
+
 ## Reproduce the tests
 
-Run `python smoke.py --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. It generates and encodes 18 training clips, 6 validation clips, and 6 held-out clips with deterministic, varied boundaries, trains real weights, scores the held-out set, and exports an MP4 from a predicted VECP split. These generated clips test the software path. Use human edits on independent footage to measure editorial quality.
+Run `python smoke.py --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. Add `--vision dinov2` to test the pretrained path. The smoke test generates and encodes 18 training clips, 6 validation clips, and 6 held-out clips with deterministic, varied boundaries, trains real weights, scores the held-out set, and exports an MP4 from a predicted VECP split. These generated clips test the software path. Use human edits on independent footage to measure editorial quality.
 
 After building the native Qt regression target, the same checkpoint can drive a real offscreen Qt timeline. Pass the Python interpreter, policy script and the smoke report to the regression executable.
 

@@ -83,6 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--vecp", required=True, type=Path)
+    parser.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
     args = parser.parse_args()
     output = args.out.resolve(strict=True)
     if any(output.iterdir()):
@@ -92,7 +93,7 @@ def main():
     validation_log, _ = generate_examples(output / "validation", "validation", 6, random.Random(166))
     test_log, test = generate_examples(output / "test", "test", 6, random.Random(493))
     checkpoint = output / "cut-policy.pt"
-    summary = train([train_log], [validation_log], checkpoint, epochs=8, seed=2026)
+    summary = train([train_log], [validation_log], checkpoint, epochs=8, seed=2026, semantic=args.vision == "dinov2")
     predictions = []
     for movie, cut in test:
         actual = suggest(checkpoint, Segment(movie, Fraction(FPS), 0, FRAMES))
