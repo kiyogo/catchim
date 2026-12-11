@@ -243,7 +243,7 @@ def envelope(active, offset, duration, normal, lowered):
 
 def apply(checkpoint, mix_checkpoint, socket, reference_id, bed_id, output, project_output):
     output, project_output = desktop_output_paths(output, project_output)
-    with DesktopClient(socket) as client:
+    with DesktopClient.session(socket) as client:
         caps = client.request({"type": "capabilities"})["result"]
         if "audio.set_gain_envelope" not in caps["actions"]:
             raise ValueError("This desktop build does not advertise gain envelopes")

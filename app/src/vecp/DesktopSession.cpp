@@ -88,7 +88,7 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             const bool video = clip.type() == editor::ClipType::Video;
             const auto asset = video || clip.type() == editor::ClipType::Audio
                 ? library.findAsset(clip.mediaId()) : nullptr;
-            const auto path = asset ? mediaPath(*asset) : std::string{};
+            const auto path = asset ? absoluteMediaPath(asset->filePath()) : std::string{};
             if (video && !videoSources.contains(clip.mediaId().str())) {
                 videoSources[clip.mediaId().str()] = path.empty() ? json(nullptr) : json(path);
             }
@@ -102,6 +102,13 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             if (const auto gain = staticGainDb(clip, *track, asset.get()); gain && !path.empty()) {
                 observed["static_audio"] = {{"path", path}, {"gain_db", *gain}};
             }
+            if (const auto* volume = clip.findAnimationChannel("volume"); volume && !volume->empty()) {
+                auto points = json::array();
+                for (const auto& point : volume->keyframes()) {
+                    points.push_back({{"time_ticks", point.time.ticks()}, {"gain_db", point.value}});
+                }
+                observed["audio_gain_points"] = std::move(points);
+            }
             clips.push_back(std::move(observed));
         }
         tracks.push_back({{"id", track->id().str()}, {"locked", track->isLocked()}, {"clips", std::move(clips)}});
@@ -112,7 +119,8 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
             {"canvas", {{"width", project.settings().canvasSize.width}, {"height", project.settings().canvasSize.height}}},
             {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)},
-            {"orderable", isOrderableScene(timeline)},
+            {"main_track", timeline.mainTrack().id().str()}, {"orderable", isOrderableScene(timeline)},
+            {"orderable_with_anchored_audio", isOrderableScene(timeline, true)},
             {"video_sources", std::move(videoSources)}, {"selected_clips", std::move(selection)}};
 }
 
@@ -281,9 +289,10 @@ json editResult(const editor::Timeline& timeline, const json& action,
 
 } // namespace
 
-std::string mediaPath(const media::MediaAsset& asset) {
+std::string absoluteMediaPath(const std::filesystem::path& source) {
+    if (source.empty()) return {};
     std::error_code ec;
-    const auto absolute = std::filesystem::absolute(asset.filePath(), ec);
+    const auto absolute = std::filesystem::absolute(source, ec);
     if (ec) return {};
     const auto path = absolute.generic_u8string();
     return {path.begin(), path.end()};
@@ -334,12 +343,17 @@ std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track
     return audio::AudioPlaybackEngine::clampDb(audio::AudioPlaybackEngine::linearToDb(gain));
 }
 
-bool isOrderableScene(const editor::Timeline& timeline) {
+bool isOrderableScene(const editor::Timeline& timeline, bool anchorAudio) {
     const auto& main = timeline.mainTrack();
     if (main.isLocked() || main.isHidden() || !timeline.bookmarks().empty() ||
         main.clips().size() < 2 || main.clips().size() > maxBatch) return false;
-    for (const auto* track : timeline.allTracks()) {
-        if (track != &main && !track->clips().empty()) return false;
+    for (const auto& track : timeline.overlayTracks()) {
+        if (!track.clips().empty()) return false;
+    }
+    if (!anchorAudio) {
+        for (const auto& track : timeline.audioTracks()) {
+            if (!track.clips().empty()) return false;
+        }
     }
     std::int64_t cursor = 0;
     for (const auto& clip : main.clips()) {
@@ -451,11 +465,14 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
 
     const auto& first = actions.front();
     if (first.is_object() && first.contains("type") && first["type"] == "timeline.reorder") {
-        if (actions.size() != 1 || !fields(first, {"type", "clips"}) || !first["clips"].is_array()) {
+        const bool anchors = fields(first, {"type", "clips", "anchor_audio"}) && first["anchor_audio"].is_boolean();
+        if (actions.size() != 1 || (!fields(first, {"type", "clips"}) && !anchors) || !first["clips"].is_array()) {
             return actionError(0, "invalid_action", "Reorder must be the only action and supply a clip order");
         }
-        if (!isOrderableScene(*timeline)) {
-            return actionError(0, "invalid_action", "Reorder requires a continuous unlocked video-only scene without bookmarks");
+        const bool anchorAudio = anchors && first["anchor_audio"].get<bool>();
+        if (!isOrderableScene(*timeline, anchorAudio)) {
+            return actionError(0, "invalid_action",
+                               "Reorder requires continuous unlocked video, no overlays or bookmarks, and an explicit choice to anchor audio");
         }
         const auto& clips = timeline->mainTrack().clips();
         const auto& order = first["clips"];

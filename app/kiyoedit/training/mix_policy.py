@@ -225,7 +225,7 @@ def apply(checkpoint, socket, reference_id, bed_id, output, project_output):
     output, project_output = desktop_output_paths(output, project_output)
     if reference_id == bed_id:
         raise ValueError("Choose two distinct audio clips")
-    with DesktopClient(socket) as client:
+    with DesktopClient.session(socket) as client:
         capabilities = client.request({"type": "capabilities"})["result"]
         if "audio.set_gain" not in capabilities["actions"]:
             raise ValueError("This desktop build does not advertise audio.set_gain")

@@ -1,7 +1,7 @@
 """Train, evaluate and run KiyoEdit video editing policies."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 import hashlib
@@ -618,6 +618,15 @@ class DesktopClient:
             self.socket.close()
             raise
 
+    @classmethod
+    @contextmanager
+    def session(cls, address_or_client):
+        if isinstance(address_or_client, cls):
+            yield address_or_client
+        else:
+            with cls(address_or_client) as client:
+                yield client
+
     def request(self, body, timeout=10, limit=None):
         self.socket.settimeout(timeout)
         line = (json.dumps(envelope(body), separators=(",", ":")) + "\n").encode()
@@ -735,7 +744,7 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
     if scene and clip_id is not None:
         raise ValueError("Choose the active scene or explicit clip IDs")
     output, project_output = desktop_output_paths(output, project_output)
-    with DesktopClient(address) as client:
+    with DesktopClient.session(address) as client:
         capabilities = client.request({"type": "capabilities"})["result"]
         if output is not None and "export.video" not in capabilities["requests"]:
             raise ValueError("This desktop build does not advertise native MP4 export")

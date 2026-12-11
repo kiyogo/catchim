@@ -201,11 +201,21 @@ def evaluate(checkpoint, test_paths, paired_pixels=False):
     return result
 
 
-def apply(checkpoint, socket, reference_id, target_id, output, project_output):
+def observed_shot(timeline, clips, ident, *, reference=False):
+    item, locked = clips.get(ident, ({}, False))
+    if "color_grade" not in item or (not reference and locked):
+        raise ValueError(f"{ident}: choose compatible visible video and unlock the target track")
+    if reference and item["color_grade"]:
+        raise ValueError("The reference clip must have its look baked into the source media")
+    path = timeline["video_sources"].get(item["media"])
+    if not path:
+        raise ValueError(f"{ident}: source video is unavailable")
+    return shot({**item, "path": path})
+
+
+def apply_grades(checkpoint, socket, reference, targets, output=None, project_output=None):
     output, project_output = desktop_output_paths(output, project_output)
-    if reference_id == target_id:
-        raise ValueError("Choose different reference and target clips")
-    with DesktopClient(socket) as client:
+    with DesktopClient.session(socket) as client:
         caps = client.request({"type": "capabilities"})["result"]
         if "color.grade" not in caps["actions"]:
             raise ValueError("This desktop build does not advertise color.grade")
@@ -217,26 +227,38 @@ def apply(checkpoint, socket, reference_id, target_id, output, project_output):
         if timeline["ticks_per_second"] != TICKS:
             raise ValueError("Unexpected desktop timebase")
         clips = {item["id"]: (item, track["locked"]) for track in timeline["tracks"] for item in track["clips"]}
-        pair = []
-        for ident in (reference_id, target_id):
-            item, locked = clips.get(ident, ({}, False))
-            if "color_grade" not in item or (ident == target_id and locked):
-                raise ValueError(f"{ident}: choose compatible visible video and unlock the target track")
-            if ident == reference_id and item["color_grade"]:
-                raise ValueError("The reference clip must have its look baked into the source media")
-            path = timeline["video_sources"].get(item["media"])
-            if not path:
-                raise ValueError(f"{ident}: source video is unavailable")
-            pair.append(shot({**item, "path": path}))
+        if targets is None:
+            main, = (track for track in timeline["tracks"] if track["id"] == timeline["main_track"])
+            targets = [item["id"] for item in main["clips"]]
+        if not targets or len(targets) > caps["max_batch"] or len(targets) != len(set(targets)):
+            raise ValueError("Choose distinct grade targets within the desktop transaction limit")
+        if isinstance(reference, str):
+            if reference in targets:
+                raise ValueError("Choose different reference and target clips")
+            source = observed_shot(timeline, clips, reference, reference=True)
+        else:
+            source = reference
+        target_shots = [observed_shot(timeline, clips, ident) for ident in targets]
         dimensions = export_dimensions(timeline) if output is not None else None
-        rows = features(*(read_pixels(clip) for clip in pair))
-        prediction = predict(rows, load_policy(checkpoint))
-        params = dict(zip(CONTROLS, (round(value, 5) for value in prediction.tolist()), strict=True))
+        reference_pixels = read_pixels(source)
+        state = load_policy(checkpoint)
+        actions = []
+        for ident, target in zip(targets, target_shots, strict=True):
+            prediction = predict(features(reference_pixels, read_pixels(target)), state)
+            params = dict(zip(CONTROLS, (round(value, 5) for value in prediction.tolist()), strict=True))
+            actions.append({"type": "color.grade", "clip": ident, "params": params})
         response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
-                                   "actions": [{"type": "color.grade", "clip": target_id, "params": params}]},
-                                  limit=caps.get("max_line_bytes"))
-        result = {"revision": response["revision"], "reference": reference_id, **response["result"]}
+                                   "actions": actions}, limit=caps.get("max_line_bytes"))
+        grades = response["result"]["actions"] if len(actions) > 1 else [response["result"]]
+        result = {"revision": response["revision"], "reference": str(source.path) if isinstance(reference, Shot) else reference,
+                  "grades": grades}
         return publish_desktop(client, result, observation["revision"], project_output, output, dimensions)
+
+
+def apply(checkpoint, socket, reference_id, target_id, output, project_output):
+    result = apply_grades(checkpoint, socket, reference_id, [target_id], output, project_output)
+    grade, = result.pop("grades")
+    return {**result, **grade}
 
 
 def main():

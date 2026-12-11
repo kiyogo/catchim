@@ -237,9 +237,9 @@ def evaluate(checkpoint, test_paths):
                              state["center"], state["scale"], state["seed"])
 
 
-def apply(checkpoint, socket, output, project_output):
+def apply(checkpoint, socket, output, project_output, *, anchor_audio=False):
     output, project_output = desktop_output_paths(output, project_output)
-    with DesktopClient(socket) as client:
+    with DesktopClient.session(socket) as client:
         capabilities = client.request({"type": "capabilities"})["result"]
         if "timeline.reorder" not in capabilities["actions"]:
             raise ValueError("This desktop build does not advertise scene reordering")
@@ -248,9 +248,13 @@ def apply(checkpoint, socket, output, project_output):
                 raise ValueError(f"This desktop build does not advertise {request}")
         observation = client.request({"type": "timeline.inspect"})
         timeline = observation["result"]
-        if not timeline["orderable"] or timeline["ticks_per_second"] != TICKS:
-            raise ValueError("Open a continuous unlocked video-only scene without bookmarks")
-        clips, = (track["clips"] for track in timeline["tracks"] if track["clips"])
+        rule = "orderable_with_anchored_audio" if anchor_audio else "orderable"
+        if not timeline.get(rule) or timeline["ticks_per_second"] != TICKS:
+            raise ValueError("Reorder needs a continuous unlocked main track without overlays or bookmarks")
+        if "main_track" in timeline:
+            clips, = (track["clips"] for track in timeline["tracks"] if track["id"] == timeline["main_track"])
+        else:
+            clips, = (track["clips"] for track in timeline["tracks"] if track["clips"])
         if len(clips) > MAX_SHOTS:
             raise ValueError(f"Choose a scene with at most {MAX_SHOTS} clips")
         fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
@@ -265,8 +269,11 @@ def apply(checkpoint, socket, output, project_output):
         features, _ = pair_features(segments)
         permutation = best_order(directed_scores(layer, features, state["center"], state["scale"]))
         order = [clips[index]["id"] for index in permutation]
+        action = {"type": "timeline.reorder", "clips": order}
+        if anchor_audio:
+            action["anchor_audio"] = True
         response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
-                                   "actions": [{"type": "timeline.reorder", "clips": order}]},
+                                   "actions": [action]},
                                   limit=capabilities.get("max_line_bytes"))
         result = {"revision": response["revision"], "clips": response["result"]["clips"]}
         return publish_desktop(client, result, observation["revision"], project_output, output, dimensions)
@@ -289,6 +296,7 @@ def main():
     editing = commands.add_parser("apply")
     editing.add_argument("--checkpoint", type=Path, required=True)
     editing.add_argument("--socket", required=True)
+    editing.add_argument("--anchor-audio", action="store_true")
     editing.add_argument("--export", type=Path)
     editing.add_argument("--save-project", type=Path)
     args = parser.parse_args()
@@ -300,7 +308,7 @@ def main():
         elif args.command == "evaluate":
             report = evaluate(args.checkpoint, args.test)
         else:
-            report = apply(args.checkpoint, args.socket, args.export, args.save_project)
+            report = apply(args.checkpoint, args.socket, args.export, args.save_project, anchor_audio=args.anchor_audio)
         print(json.dumps(report))
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"KiyoEdit order: {error}\n")

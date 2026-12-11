@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,10 +17,10 @@ namespace catchim::vecp {
 bool isPlainVideo(const editor::Clip& clip);
 std::optional<nlohmann::json> clipGrade(const editor::Clip& clip, const editor::Track& track,
                                         const media::MediaAsset* asset);
-bool isOrderableScene(const editor::Timeline& timeline);
+bool isOrderableScene(const editor::Timeline& timeline, bool anchorAudio = false);
 std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
                                    const media::MediaAsset* asset);
-std::string mediaPath(const media::MediaAsset& asset);
+std::string absoluteMediaPath(const std::filesystem::path& source);
 
 struct DesktopExport {
     std::uint64_t revision;

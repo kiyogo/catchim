@@ -134,7 +134,10 @@ nlohmann::json LocalServer::saveProjectCopy(const DesktopProjectSave& request) {
     auto snapshot = engine_.project();
     media::saveMediaReferences(snapshot, library_);
     for (auto& asset : snapshot.mediaAssets()) {
-        if (!asset.path.empty()) asset.path = QFileInfo(QString::fromUtf8(asset.path)).absoluteFilePath().toStdString();
+        if (asset.path.empty()) continue;
+        auto absolute = absoluteMediaPath(QString::fromUtf8(asset.path).toStdU16String());
+        if (absolute.empty()) return fail("Cannot resolve a media reference");
+        asset.path = std::move(absolute);
     }
     try {
         auto saved = storage::ProjectStorage::saveAtomic(snapshot, staged.toStdU16String());

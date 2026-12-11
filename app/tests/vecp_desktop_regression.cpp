@@ -151,6 +151,30 @@ void runOrder(const QString& videoPath) {
     require(engine.undo() && engine.saveProjectToJson() == original && engine.redo() &&
             engine.saveProjectToJson() == ordered, "order history did not round-trip");
 
+    const auto audioTrack = timeline->addTrack(editor::TrackType::Audio, "Anchored audio").id();
+    const core::ClipId sound("sound");
+    editor::Clip audio(sound, editor::ClipType::Audio, "Anchored sound", aDuration, bDuration);
+    require(engine.addClip(audioTrack, std::move(audio)), "could not place anchored audio fixture");
+    const auto withAudio = engine.saveProjectToJson();
+    const auto observed = client.request({{"type", "timeline.inspect"}})["result"];
+    require(observed["main_track"] == timeline->mainTrack().id().str() &&
+            observed["orderable"] == false && observed["orderable_with_anchored_audio"] == true,
+            "timeline observation did not distinguish anchored audio");
+    auto anchored = json{{"type", "timeline.reorder"}, {"clips", {a.str(), b.str()}}};
+    const auto anchoredRevision = engine.editRevision();
+    require(request(json::array({anchored}), anchoredRevision)["error"]["code"] == "invalid_action",
+            "reorder changed a scene with audio without explicit anchoring");
+    anchored["anchor_audio"] = "true";
+    require(request(json::array({anchored}), anchoredRevision)["error"]["code"] == "invalid_action" &&
+            engine.editRevision() == anchoredRevision && engine.saveProjectToJson() == withAudio,
+            "reorder accepted a non-boolean audio flag");
+    anchored["anchor_audio"] = true;
+    require(request(json::array({anchored}), anchoredRevision)["result"]["clips"] == anchored["clips"] &&
+            timeline->findClip(a)->startTime() == TimelineTime::zero() &&
+            timeline->findClip(sound)->startTime() == aDuration &&
+            timeline->findClip(sound)->duration() == bDuration && engine.undo() &&
+            engine.saveProjectToJson() == withAudio, "reorder moved the audio or Undo lost the previous order");
+
     auto& animation = timeline->findClip(a)->getOrCreateAnimationChannel("opacity", 0.75);
     editor::Keyframe shape{};
     shape.value = 0.5;
@@ -892,7 +916,7 @@ void runExport() {
     };
     const auto main = timeline->mainTrack().id();
     const auto bed = timeline->addTrack(editor::TrackType::Audio, "Music").id();
-    add(red, "red", editor::ClipType::Video, main, 0, 1.5);
+    add(QDir::current().relativeFilePath(red), "red", editor::ClipType::Video, main, 0, 1.5);
     add(blue, "blue", editor::ClipType::Video, main, 1.5, 1);
     add(music, "bed", editor::ClipType::Audio, bed, 0, 2.5);
 #if defined(CATCHIM_HAVE_FFMPEG_DECODER)
@@ -1040,6 +1064,16 @@ void runExport() {
             "envelope did not install one native animation channel");
     require(changeGain(json::array({envelope}))["error"]["code"] == "invalid_action",
             "envelope overwrote existing automation");
+    const auto envelopeObservation = client.request({{"type", "timeline.inspect"}})["result"];
+    bool foundAutomation = false;
+    for (const auto& track : envelopeObservation["tracks"]) {
+        for (const auto& clip : track["clips"]) {
+            if (clip["id"] == "bed") {
+                foundAutomation = clip["audio_gain_points"] == points && !clip.contains("static_audio");
+            }
+        }
+    }
+    require(foundAutomation, "timeline observation lost the applied gain keyframes");
     engine.selectClips({core::ClipId("red"), core::ClipId("bed")});
     require(recorder.recordMix(), "could not approve native gain envelope");
     const auto journal = fileContents(mixFile).trimmed().split('\n');
@@ -1064,6 +1098,14 @@ void runExport() {
     require(client.request({{"type", "project.save"}, {"expected_revision", engine.editRevision()},
                             {"path", envelopeProject.toStdString()}}).contains("result"),
             "could not save the native envelope");
+    const auto savedEnvelope = json::parse(fileContents(envelopeProject).toStdString());
+    const auto& originalPaths = initial["result"]["video_sources"];
+    for (const auto& asset : savedEnvelope["mediaAssets"]) {
+        const auto id = asset["id"].get<std::string>();
+        if (originalPaths.contains(id)) {
+            require(asset["path"] == originalPaths[id], "save and observation disagreed on the absolute media path");
+        }
+    }
     const auto reopenedPath = dir.filePath("envelope-reopened.mp4");
     verifyReopenedProject(engine, library, envelopeProject, reopenedPath, 60);
     const auto reopened = mediaCommand("ffmpeg", {"-v", "error", "-i", reopenedPath, "-vn", "-ac", "1",

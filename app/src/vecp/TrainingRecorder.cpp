@@ -19,7 +19,7 @@ nlohmann::json sampleMetadata(const editor::Project& project, const editor::Scen
     if (!clip || !isPlainVideo(*clip)) return nullptr;
     const auto asset = library.findAsset(clip->mediaId());
     if (!asset) return nullptr;
-    const auto path = mediaPath(*asset);
+    const auto path = absoluteMediaPath(asset->filePath());
     if (path.empty()) return nullptr;
     const auto rate = project.settings().fps;
     return {{"project", project.metadata().id.str()}, {"scene", scene.id().str()}, {"path", path},
@@ -108,7 +108,7 @@ bool TrainingRecorder::recordMix() {
             gain = staticGainDb(*clip, *track, asset.get());
         }
         if (!gain) return nullptr;
-        const auto path = mediaPath(*asset);
+        const auto path = absoluteMediaPath(asset->filePath());
         if (path.empty()) return nullptr;
         return {{"clip", id.str()}, {"path", path}, {"start_ticks", clip->startTime().ticks()},
                 {"duration_ticks", clip->duration().ticks()}, {"source_in_ticks", clip->trimStart().ticks()},
