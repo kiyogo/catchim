@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from policy_models import ASSEMBLY_DECISIONS
 from reviewed_cut_benchmark import SCHEMA, read_manifest, review_windows, summarize
 
 
@@ -50,6 +51,15 @@ class ReviewedCutBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["false_edit_rate_on_keep"], 1.0)
         self.assertEqual(result["forced_localization_on_cut_windows"]["learned_split_rank"]["mean_error_frames"], 2.5)
         self.assertEqual(result["forced_localization_on_cut_windows"]["adjacent_rgb"]["within_two_frames"], 1.0)
+
+    def test_assembly_drop_predictions_count_as_false_edits(self):
+        rows = [
+            self.row("split", 23, "split", 24, learned=24, rgb=23),
+            self.row("keep", None, "drop", None, learned=10, rgb=10),
+        ]
+        result = summarize(rows, ASSEMBLY_DECISIONS)
+        self.assertEqual(result["confusion_matrix"]["keep"]["drop"], 1)
+        self.assertEqual(result["false_edit_rate_on_keep"], 1.0)
 
     def row(self, reference_task, reference_cut, prediction_task, prediction_cut, *, learned, rgb):
         return {

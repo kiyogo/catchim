@@ -11,10 +11,10 @@ import subprocess
 import torch
 
 from cut_policy import (
-    TICKS, Segment, boundary_scores, command, decode, fps_ratio, frame_limit, integer, load_model, nearest,
+    JOINT_TASKS, TICKS, Segment, boundary_scores, command, decode, fps_ratio, frame_limit, integer, load_model, nearest,
     require_disjoint, rgb_boundary_scores, score_windows,
 )
-from policy_models import Decision, choose, decision_metrics
+from policy_models import DECISIONS, Decision, choose, decision_metrics
 
 SCHEMA = "kiyoedit.reviewed-cuts/1"
 METHODS = ("learned_split_rank", "adjacent_rgb", "midpoint")
@@ -98,10 +98,10 @@ def check_disjoint(state, films):
 @torch.inference_mode()
 def evaluate_window(model, task, film, window):
     segment = Segment(film.path, film.fps, nearest(window.start * TICKS / film.fps), window.frames)
-    features = decode(segment, model.semantic)
-    if task == "auto":
+    features = decode(segment, model.semantic, getattr(model, "appearance", False))
+    if task in JOINT_TASKS:
         actions, best_frames = score_windows(model, ((features, 1, slice(None)),))
-        decision = choose(actions, best_frames)
+        decision = choose(actions, best_frames, decisions=model.decisions)
         forced_split = int(best_frames[0])
         pixels = rgb_boundary_scores(features[0])
     else:
@@ -115,9 +115,9 @@ def evaluate_window(model, task, film, window):
     }
 
 
-def summarize(results):
+def summarize(results, decisions=DECISIONS):
     pairs = [(Decision(**row["reference"]), Decision(**row["prediction"])) for row in results]
-    metrics = decision_metrics(pairs)
+    metrics = decision_metrics(pairs, decisions)
     split_windows = [row for row in results if row["reference"]["task"] == "split"]
     split_predictions = sum(row["prediction"]["task"] == "split" for row in results)
     localized = sum(pred.task == "split" and gold.cut is not None and abs(pred.cut - gold.cut) <= 2
@@ -141,8 +141,9 @@ def evaluate(checkpoint, manifest, media_directory):
     films = read_manifest(manifest, media_directory.resolve(strict=True))
     model, state = load_model(checkpoint)
     task = state.get("task", "split")
-    if task not in ("auto", "split"):
-        raise ValueError("The reviewed-cut benchmark expects an Auto or Split checkpoint")
+    if task not in (*JOINT_TASKS, "split"):
+        raise ValueError("The reviewed-cut benchmark expects an Assembly, Auto or Split checkpoint")
+    decisions = model.decisions if task in JOINT_TASKS else DECISIONS
     check_disjoint(state, films)
     by_film = {film.ident: [evaluate_window(model, task, film, window) for window in film.windows] for film in films}
     results = [item for items in by_film.values() for item in items]
@@ -152,11 +153,11 @@ def evaluate(checkpoint, manifest, media_directory):
         "checkpoint_schema": state["schema"],
         "vision": state.get("vision", "rgb"),
         "task": task,
-        "overall": summarize(results),
+        "overall": summarize(results, decisions),
         "films": {
             film.ident: {"title": film.info["title"], "credit": film.info["credit"],
                          "source_page": film.info["source_page"], "source_url": film.info["source_url"],
-                         "license_url": film.info["license_url"], **summarize(by_film[film.ident])}
+                         "license_url": film.info["license_url"], **summarize(by_film[film.ident], decisions)}
             for film in films
         },
         "windows": results,

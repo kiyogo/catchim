@@ -234,7 +234,7 @@ Candidate cuts were sampled across each film using FFmpeg's scene score, then re
   --media-dir /path/to/reviewed-film-files
 ```
 
-The report separates the full Auto decision from localization with Split forced, and gives midpoint and adjacent-RGB baselines. It reports effects on continuous shots and results per film. Keep the manifest out of training and validation when using it as a final evaluation set.
+The report separates the full Assembly or Auto decision from localization with Split forced, and gives midpoint and adjacent-RGB baselines. It reports effects on continuous shots and results per film. Keep the manifest out of training and validation when using it as a final evaluation set.
 
 ## Reproduce the tests
 
