@@ -683,17 +683,25 @@ def desktop_targets(timeline, fps, clip_id, scene):
     return targets, skipped
 
 
-def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None, scene=False, close_gaps=False):
+def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None,
+                  scene=False, close_gaps=False, project_output=None):
     if scene and clip_id is not None:
         raise ValueError("Choose the active scene or explicit clip IDs")
     if output is not None:
         output = output.absolute()
         if output.suffix.lower() != ".mp4" or not output.parent.is_dir() or os.path.lexists(output):
             raise ValueError("Use a new .mp4 path in an existing directory")
+    if project_output is not None:
+        project_output = project_output.absolute()
+        if (project_output.suffix.lower() not in (".catchim", ".json")
+                or not project_output.parent.is_dir() or os.path.lexists(project_output)):
+            raise ValueError("Use a new .catchim or .json path in an existing directory")
     with DesktopClient(address) as client:
         capabilities = client.request({"type": "capabilities"})["result"]
         if output is not None and "export.video" not in capabilities["requests"]:
             raise ValueError("This desktop build does not advertise native MP4 export")
+        if project_output is not None and "project.save" not in capabilities["requests"]:
+            raise ValueError("This desktop build does not advertise project saving")
         if close_gaps and "timeline.close_gaps" not in capabilities["actions"]:
             raise ValueError("This desktop build does not advertise timeline gap closure")
         observation = client.request({"type": "timeline.inspect"})
@@ -740,7 +748,14 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         elif client.request({"type": "timeline.inspect"})["revision"] != revision:
             raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
         result["revision"] = revision
+        outcome = "Edits committed" if revision != observation["revision"] else "Timeline kept"
 
+        if project_output is not None:
+            try:
+                result["project"] = client.request({"type": "project.save", "expected_revision": revision,
+                                                    "path": str(project_output)})
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{outcome} at revision {revision}. Project save failed: {error}") from error
         if output is not None:
             try:
                 result["export"] = client.request(
@@ -749,7 +764,8 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
                     timeout=None,
                 )
             except (OSError, ValueError) as error:
-                outcome = "Edits committed" if revision != observation["revision"] else "Timeline kept"
+                if project_output is not None:
+                    outcome = f"Project copy saved to {project_output}"
                 raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
         return result
 
@@ -783,6 +799,7 @@ def main():
     target.add_argument("--scene", action="store_true", help="Run on all supported clips in the active scene")
     apply.add_argument("--close-gaps", action="store_true", help="Close intervals empty across every track after editing")
     apply.add_argument("--export", type=Path, metavar="NEW_MP4", help="Export the edited native timeline")
+    apply.add_argument("--save-project", type=Path, metavar="NEW_PROJECT", help="Save an editable Catchim project copy")
     apply.add_argument("--export-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     args = parser.parse_args()
     try:
@@ -799,7 +816,7 @@ def main():
             if args.export_size is not None and args.export is None:
                 raise ValueError("--export-size requires --export")
             result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size,
-                                   args.scene, args.close_gaps)
+                                   args.scene, args.close_gaps, args.save_project)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"KiyoEdit: {error}\n")

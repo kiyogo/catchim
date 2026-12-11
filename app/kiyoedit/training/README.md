@@ -47,6 +47,8 @@ The client loads the checkpoint once and resolves each clip and source from the 
 
 Add `--close-gaps` to compact the active scene after those decisions in the same Undo step. This scene-wide operation removes intervals with no clips on any track. Existing empty intervals are included. Sound beds and overlays keep the intervals they cover, and the operation rolls back if a locked clip would move. The response includes the removed time in ticks.
 
+Add `--save-project /new/path/edit.catchim` to save an editable copy. Use Catchim's Open Project command or launch `Catchim --open-project /new/path/edit.catchim` to reopen it. You can combine saving with `--export`. Both requests use the revision produced by the edit. The project is published first and can be reopened if a later video export fails. It references the existing media files at their original locations.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.
@@ -106,4 +108,4 @@ After building the native Qt regression target, the same checkpoint can drive a 
   ~/.venvs/kiyoedit/bin/python "$PWD/cut_policy.py" /path/to/evaluation.json /existing/empty/native-exports
 ```
 
-The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision, `scene.mp4` for the combined edit, and `scene-compacted.mp4` after gap closure. With a single-task report, pass a new MP4 path instead.
+The final argument is optional. With an Auto report, the Qt regression exports one MP4 per decision, `scene.mp4` for the combined edit, and `scene-compacted.mp4` after gap closure. It saves that compacted project as `scene-compacted.catchim`, opens the project in another editor window, and exports it again. With a single-task report, pass a new MP4 path instead.

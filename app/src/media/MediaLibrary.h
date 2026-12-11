@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 
+namespace catchim::editor { class Project; }
+
 namespace catchim::media {
 
 class MediaLibrary {
@@ -25,5 +27,8 @@ public:
 private:
     std::vector<std::shared_ptr<MediaAsset>> assets_;
 };
+
+void saveMediaReferences(editor::Project& project, const MediaLibrary& library);
+void restoreMediaReferences(const editor::Project& project, MediaLibrary& library);
 
 } // namespace catchim::media

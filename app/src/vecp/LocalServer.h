@@ -21,6 +21,7 @@ public:
 private:
     void acceptClients();
     void readRequests(QLocalSocket& client);
+    nlohmann::json saveProjectCopy(const DesktopProjectSave& request);
     void startExport(QLocalSocket& client, DesktopExport request);
     void continueRequests(QLocalSocket& client);
 

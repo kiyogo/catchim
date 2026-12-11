@@ -199,7 +199,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     const auto& type = request["type"];
     if (type == "capabilities" && fields(request, {"type"})) {
-        auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply"});
+        auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply", "project.save"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
                                 {"actions", {"timeline.split", "timeline.trim", "timeline.close_gaps"}}, {"max_batch", maxBatch},
@@ -209,6 +209,22 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     if (!timeline) return error("no_project", "Open a project first");
     if (type == "timeline.inspect" && fields(request, {"type"})) {
         return reply("result", inspect(engine_, *timeline, library_));
+    }
+    if (type == "project.save") {
+        if (!fields(request, {"type", "expected_revision", "path"}) ||
+            !request["expected_revision"].is_number_unsigned() || !request["path"].is_string()) {
+            return error("invalid_request", "Expected project.save with a revision and output path");
+        }
+        const auto revision = request["expected_revision"].get<std::uint64_t>();
+        if (revision != engine_.editRevision()) {
+            return error("revision_conflict", "Inspect the current desktop timeline and retry");
+        }
+        if (!canEdit) return error("editor_busy", "Finish the native gesture or dialog before saving a copy");
+        auto path = request["path"].get<std::string>();
+        if (path.empty() || path.find('\0') != std::string::npos) {
+            return error("save_failed", "Use a new .catchim or .json path");
+        }
+        return DesktopProjectSave{revision, std::move(path)};
     }
     if (type == "export.video") {
         if (!fields(request, {"type", "expected_revision", "path", "width", "height"}) ||

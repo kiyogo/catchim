@@ -457,6 +457,40 @@ json runPolicy(const QString& python, const QStringList& arguments) {
     return json::parse(process.readAllStandardOutput().toStdString());
 }
 
+void verifyReopenedProject(const editor::EditorEngine& expected, const media::MediaLibrary& sources,
+                           const QString& path, const QString& exportPath = {}, int frames = 0) {
+    editor::EditorEngine restored;
+    media::MediaLibrary library;
+    render::RenderEngine renderer(320, 180);
+    ui::MainWindow window(restored, library, renderer);
+    window.resize(1280, 840);
+    window.show();
+    QApplication::processEvents();
+    require(window.openProjectFile(path), "native project loader rejected the saved file");
+
+    const auto original = json::parse(expected.saveProjectToJson());
+    const auto opened = json::parse(restored.saveProjectToJson());
+    require(restored.project().metadata().id == expected.project().metadata().id &&
+            restored.project().currentSceneId() == expected.project().currentSceneId() &&
+            opened.at("scenes") == original.at("scenes") && opened.at("settings") == original.at("settings"),
+            "reopened project differs from the edited timeline");
+    require(library.assets().size() == sources.assets().size(), "reopened project lost sources from its media library");
+    for (const auto& asset : sources.assets()) {
+        const auto copy = library.findAsset(asset->id());
+        require(copy && copy->filePath().is_absolute() && std::filesystem::equivalent(copy->filePath(), asset->filePath()) &&
+                copy->hasAudio() == asset->hasAudio() && copy->hasVideo() == asset->hasVideo(),
+                "reopened project did not relink the original media");
+    }
+    if (exportPath.isEmpty()) return;
+    vecp::LocalServer server(restored, library);
+    require(server.start(), "could not reopen the VECP socket for the saved project");
+    Client client(server.address());
+    const auto response = client.request({{"type", "export.video"}, {"expected_revision", restored.editRevision()},
+        {"path", exportPath.toStdString()}, {"width", 96}, {"height", 64}}, false, 30000);
+    require(response.contains("result") && response["result"]["duration_frames"] == frames &&
+            QFileInfo(exportPath).size() > 0, "reopened project could not export its saved timeline");
+}
+
 void runModelCase(const QString& python, const QString& policy, const json& sample, const json& heldOut,
                   const json& expectedAction, const QString& output) {
     const auto path = heldOut.at("video").get<std::string>();
@@ -594,6 +628,12 @@ void runModelBatch(const QString& python, const QString& policy, const json& sam
                      "--socket", server.address()};
     if (closeGaps) args << "--close-gaps";
     if (!output.isEmpty()) args << "--export" << output;
+    QString projectCopy;
+    if (closeGaps && !output.isEmpty()) {
+        const QFileInfo file(output);
+        projectCopy = file.absoluteDir().filePath(file.completeBaseName() + ".catchim");
+        args << "--save-project" << projectCopy;
+    }
     const auto result = runPolicy(python, args);
     require(result.at("revision") == revision + 1 && engine.history().undoIndex() == undoIndex + 1 &&
             result.at("response").at("result").at("actions").size() == (closeGaps ? 4 : 3),
@@ -642,6 +682,16 @@ void runModelBatch(const QString& python, const QString& policy, const json& sam
                     frames * 3 + cases.at("trim-end").at("prediction_frame").get<int>() - removedFrames,
                 "native scene was not exported at the edited revision");
         std::cout << "Trained model exported one edited scene to " << output.toStdString() << '\n';
+        if (!projectCopy.isEmpty()) {
+            const auto& projectResult = result.at("project").at("result");
+            require(projectResult.at("source_revision") == exported.at("source_revision") &&
+                    engine.history().undoIndex() == undoIndex + 1,
+                    "project and MP4 were saved at different edited revisions");
+            const QFileInfo file(output);
+            const auto reopened = file.absoluteDir().filePath(file.completeBaseName() + "-reopened.mp4");
+            verifyReopenedProject(engine, library, projectCopy, reopened, exported.at("duration_frames").get<int>());
+            std::cout << "Saved and reopened the editable Qt project at " << projectCopy.toStdString() << '\n';
+        }
     }
     pressKey(window, Qt::Key_Z, Qt::ControlModifier);
     require(engine.saveProjectToJson() == original, "native Undo did not restore the model-edited scene");
@@ -818,6 +868,24 @@ void runExport() {
     require(QFile::rename(movedAudio, music), "could not restore the audio fixture");
     require(rejectedAudio["error"]["code"] == "render_failed" && !QFile::exists(failed),
             "an offline audio track must fail even after a previous export decoded it");
+    engine.project().createScene("Alternate Scene");
+    engine.notifyProjectChanged();
+    const auto savedPath = dir.filePath(QString::fromUtf8("Bản dựng.catchim"));
+    const auto state = engine.saveProjectToJson();
+    const auto saveRevision = engine.editRevision();
+    const auto saveHistory = engine.history().undoIndex();
+    auto save = json{{"type", "project.save"}, {"expected_revision", saveRevision - 1}, {"path", savedPath.toStdString()}};
+    require(client.request(save)["error"]["code"] == "revision_conflict" && !QFile::exists(savedPath),
+            "a stale revision unexpectedly wrote a project file");
+    save["expected_revision"] = saveRevision;
+    const auto saved = client.request(save);
+    require(saved["result"]["source_revision"] == saveRevision && saved["revision"] == saveRevision &&
+            engine.saveProjectToJson() == state && engine.history().undoIndex() == saveHistory,
+            "saving a project copy changed the active project or its history");
+    const auto bytes = fileContents(savedPath);
+    require(client.request(save)["error"]["code"] == "save_failed" && fileContents(savedPath) == bytes,
+            "project save replaced an existing file");
+    verifyReopenedProject(engine, library, savedPath);
     require(dir.entryList({".kiyoedit-*"}, QDir::Dirs | QDir::Hidden).isEmpty(),
             "the renderer left a temporary directory");
     std::cout << "Native VECP MP4 export, actual frames, mixed audio and source errors verified\n";

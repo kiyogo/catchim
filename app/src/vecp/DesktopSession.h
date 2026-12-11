@@ -22,7 +22,12 @@ struct DesktopExport {
     int height;
 };
 
-using DesktopResponse = std::variant<nlohmann::json, DesktopExport>;
+struct DesktopProjectSave {
+    std::uint64_t revision;
+    std::string path;
+};
+
+using DesktopResponse = std::variant<nlohmann::json, DesktopExport, DesktopProjectSave>;
 
 // Access from the same thread as the editor and its UI callbacks.
 class DesktopSession {

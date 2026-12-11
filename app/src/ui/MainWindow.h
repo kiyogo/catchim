@@ -27,6 +27,9 @@ public:
         QWidget* parent = nullptr
     );
     ~MainWindow() override;
+#if !defined(__EMSCRIPTEN__)
+    bool openProjectFile(const QString& path);
+#endif
     audio::PlaybackAudioSession::Statistics playbackAudioStatistics() const {return audioSession_.statistics();}
     void setPlaybackOutputVolume(float volume){audioSession_.setVolume(volume);}
 

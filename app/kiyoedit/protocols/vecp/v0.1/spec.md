@@ -18,7 +18,7 @@ Every response carries the current `revision`, which is null before a project op
 {"protocol":"VECP","version":"0.1","revision":0,"error":{"code":"not_found","message":"Unknown video clip missing","action_index":0}}
 ```
 
-Error codes include `invalid_request`, `unsupported_version`, `no_project`, `project_exists`, `invalid_timebase`, `invalid_action`, `not_found`, `revision_conflict`, `empty_history`, `invalid_recording`, `media_error` and `render_failed`. Messages are human-readable and may change. `action_index` is zero-based when a batch action fails resolution or execution.
+Error codes include `invalid_request`, `unsupported_version`, `no_project`, `project_exists`, `invalid_timebase`, `invalid_action`, `not_found`, `revision_conflict`, `empty_history`, `invalid_recording`, `media_error`, `save_failed` and `render_failed`. Messages are human-readable and may change. `action_index` is zero-based when a batch action fails resolution or execution.
 
 ## Project time and timeline
 
@@ -90,5 +90,6 @@ Desktop batches may end with `{"type":"timeline.close_gaps"}`. It finds interval
 
 The desktop adapter accepts video at forward 1× speed without keyframes for Split and Trim and applies the editor's placement and edit constraints. It reports `editor_busy` while a mouse gesture or modal dialog is active. The Qt app owns project state and command history, including normal Undo and Redo.
 
+Desktop `project.save` takes `expected_revision` and a new `.catchim` or `.json` path in an existing directory. It saves the complete project with the active scene and absolute local media references. The file opens in Catchim's normal Open Project flow. The destination filesystem must support hard links so publication preserves existing files. The result contains `path`, `project`, `scene`, and `source_revision`. The open project and its history retain their state. The project copy references the original media files.
 
 Desktop `export.video` uses the same envelope and fields as the headless request. It is advertised when native decoding, FFmpeg and ffprobe are available. It snapshots the active scene and its media references at the requested revision, renders through the Qt export worker, mixes stereo audio at 48 kHz, and publishes a verified H.264/AAC MP4 at a new path. It returns `path`, `duration_frames` and `source_revision`. The protocol processes later requests on the connection after the export reply. Edits in the Qt UI can continue during export. Disconnecting cancels the worker and prevents publication before completion. Destination filesystems must support hard links.

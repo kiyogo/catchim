@@ -1,5 +1,6 @@
 #include "LocalServer.h"
 
+#include "storage/ProjectStorage.h"
 #include "ui/export/ExportWorker.h"
 #include <QDir>
 #include <QFileInfo>
@@ -27,6 +28,16 @@ void writeReply(QLocalSocket& client, const nlohmann::json& reply) {
     const auto response = reply.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     client.write(response.data(), response.size());
     client.write("\n", 1);
+}
+
+bool hasNewFilePath(const QFileInfo& info) {
+    return info.absoluteDir().exists() && !info.exists() && !info.isSymLink();
+}
+
+std::error_code publishNewFile(const QString& staged, const QString& destination) {
+    std::error_code error;
+    std::filesystem::create_hard_link(staged.toStdU16String(), destination.toStdU16String(), error);
+    return error;
 }
 
 } // namespace
@@ -99,9 +110,44 @@ void LocalServer::readRequests(QLocalSocket& client) {
         startExport(client, std::move(*request));
         return;
     }
-    writeReply(client, std::get<nlohmann::json>(response));
+    if (auto* request = std::get_if<DesktopProjectSave>(&response)) {
+        writeReply(client, saveProjectCopy(*request));
+    } else {
+        writeReply(client, std::get<nlohmann::json>(response));
+    }
     if (!complete) client.disconnectFromServer();
     else continueRequests(client);
+}
+
+nlohmann::json LocalServer::saveProjectCopy(const DesktopProjectSave& request) {
+    const auto fail = [&](std::string message) {
+        return session_.reply("error", {{"code", "save_failed"}, {"message", std::move(message)}});
+    };
+    const QFileInfo destination(QString::fromUtf8(request.path));
+    const auto extension = destination.suffix().toLower();
+    if (!hasNewFilePath(destination) || (extension != "json" && extension != "catchim")) {
+        return fail("Use a new .catchim or .json path in an existing destination directory");
+    }
+    const QTemporaryDir stage(destination.absoluteDir().filePath(".kiyoedit-XXXXXX"));
+    if (!stage.isValid()) return fail("Cannot stage the project in the destination directory");
+    const auto staged = stage.filePath("project.json");
+    auto snapshot = engine_.project();
+    media::saveMediaReferences(snapshot, library_);
+    for (auto& asset : snapshot.mediaAssets()) {
+        if (!asset.path.empty()) asset.path = QFileInfo(QString::fromUtf8(asset.path)).absoluteFilePath().toStdString();
+    }
+    try {
+        auto saved = storage::ProjectStorage::saveAtomic(snapshot, staged.toStdU16String());
+        if (!saved.ok()) return fail(saved.message());
+    } catch (const std::exception& error) {
+        return fail(error.what());
+    }
+    const auto target = destination.absoluteFilePath();
+    if (auto error = publishNewFile(staged, target)) {
+        return fail("Cannot publish the new project: " + error.message());
+    }
+    return session_.reply("result", {{"path", target.toStdString()}, {"project", snapshot.metadata().id.str()},
+                                     {"scene", snapshot.currentSceneId().str()}, {"source_revision", request.revision}});
 }
 
 void LocalServer::startExport(QLocalSocket& client, DesktopExport request) {
@@ -111,8 +157,7 @@ void LocalServer::startExport(QLocalSocket& client, DesktopExport request) {
     };
     const QFileInfo requested(QString::fromUtf8(request.path));
     const auto parent = requested.absoluteDir();
-    if (!parent.exists() || requested.suffix().compare("mp4", Qt::CaseInsensitive) != 0 ||
-        requested.exists() || requested.isSymLink()) {
+    if (!hasNewFilePath(requested) || requested.suffix().compare("mp4", Qt::CaseInsensitive) != 0) {
         fail("Use a new .mp4 path in an existing destination directory");
         return;
     }
@@ -153,10 +198,7 @@ void LocalServer::startExport(QLocalSocket& client, DesktopExport request) {
             if (!connection || connection->state() != QLocalSocket::ConnectedState) return;
             auto details = message.toStdString();
             if (succeeded) {
-                std::error_code error;
-                std::filesystem::create_hard_link(finished->intermediate.toStdU16String(),
-                                                  finished->target.toStdU16String(), error);
-                if (error) {
+                if (auto error = publishNewFile(finished->intermediate, finished->target)) {
                     succeeded = false;
                     details = "Cannot publish the new MP4: " + error.message();
                 }

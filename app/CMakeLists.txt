@@ -704,7 +704,7 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(catchim_vecp PUBLIC catchim_editor nlohmann_json::nlohmann_json PRIVATE catchim_media)
     if(HAVE_QT6)
         target_sources(catchim_vecp PRIVATE src/vecp/LocalServer.cpp src/vecp/TrainingRecorder.cpp)
-        target_link_libraries(catchim_vecp PUBLIC Qt6::Core Qt6::Gui Qt6::Network)
+        target_link_libraries(catchim_vecp PUBLIC Qt6::Core Qt6::Gui Qt6::Network PRIVATE catchim_storage)
     endif()
 endif()
 
