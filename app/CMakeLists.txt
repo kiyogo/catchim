@@ -479,6 +479,19 @@ add_library(catchim_media STATIC
     src/media/MediaUploadToastEngine.h
 )
 target_link_libraries(catchim_media PUBLIC catchim_core catchim_editor catchim_storage)
+if(UNIX AND NOT EMSCRIPTEN)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(CATCHIM_LIBAV QUIET IMPORTED_TARGET
+            libavformat libavcodec libavutil>=57 libswscale libswresample)
+    endif()
+    if(TARGET PkgConfig::CATCHIM_LIBAV)
+        target_sources(catchim_media PRIVATE src/media/decoder/FfmpegDecoder.cpp)
+        target_link_libraries(catchim_media PRIVATE PkgConfig::CATCHIM_LIBAV)
+        target_compile_definitions(catchim_media PUBLIC CATCHIM_HAVE_FFMPEG_DECODER)
+    endif()
+endif()
+
 if(WIN32)
     target_link_libraries(catchim_media PUBLIC mfplat mfreadwrite mfuuid propsys d3d11 dxgi)
 endif()
@@ -749,6 +762,10 @@ if(HAVE_QT6)
         Qt6::Svg
         Qt6::OpenGL
     )
+
+    if(NOT EMSCRIPTEN)
+        target_link_libraries(catchim_vecp PRIVATE catchim_ui)
+    endif()
 
     # The editor paints into QWidget/QPainter and does not require the
     # desktop-only QOpenGLWidget wrapper. Link it only when the kit provides it.

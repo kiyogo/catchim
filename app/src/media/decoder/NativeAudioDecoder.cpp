@@ -1,4 +1,7 @@
 #include "NativeAudioDecoder.h"
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+#include "FfmpegDecoder.h"
+#endif
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -78,6 +81,23 @@ std::shared_ptr<const std::vector<float>> NativeAudioDecoder::getAudioWindow(
     if (windowCache_.size() >= 8) windowCache_.clear();
     windowCache_[key] = pcm;
     return pcm;
+#elif defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    if (targetSampleRate <= 0 || targetChannels <= 0 || targetChannels > 8 ||
+        !std::isfinite(startSeconds) || !std::isfinite(endSeconds) ||
+        endSeconds < startSeconds || endSeconds > INT64_MAX / 2.0 / targetSampleRate) return nullptr;
+    windowStart = std::max(0.0, std::floor(startSeconds / 2.0) * 2.0);
+    const double windowEnd = std::max(windowStart + 4.0, std::ceil(endSeconds / 2.0) * 2.0);
+    if (windowEnd - windowStart > 60.0) return nullptr;
+    const auto first = std::llround(windowStart * targetSampleRate);
+    const auto frames = std::llround((windowEnd - windowStart) * targetSampleRate);
+    const auto key = path.string() + "@window/" + std::to_string(targetSampleRate) + "/" +
+        std::to_string(targetChannels) + "/" + std::to_string(first) + "/" + std::to_string(frames);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto it = windowCache_.find(key); it != windowCache_.end()) return it->second;
+    auto pcm = decodeFfmpegAudio(path, targetSampleRate, targetChannels, first, frames);
+    if (!pcm) return nullptr;
+    if (windowCache_.size() >= 8) windowCache_.clear();
+    return windowCache_.emplace(key, std::move(pcm)).first->second;
 #else
     windowStart = 0;
     return getAudioBuffer(path, targetSampleRate, targetChannels);
@@ -257,6 +277,12 @@ std::shared_ptr<const std::vector<float>> NativeAudioDecoder::getAudioBuffer(
     }
 #endif
 
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    if (auto pcm = decodeFfmpegAudio(path, targetSampleRate, targetChannels)) {
+        if (cache_.size() >= 8) cache_.clear();
+        return cache_.emplace(pathKey, std::move(pcm)).first->second;
+    }
+#endif
     failedCache_.insert(pathKey);
     return nullptr;
 }

@@ -16,6 +16,7 @@
 
 namespace catchim::media {
 class MediaLibrary;
+class NativeAudioDecoder;
 }
 
 namespace catchim::audio {
@@ -66,6 +67,10 @@ public:
         bool incremental = false
     );
 
+    // Export can use its own source windows instead of sharing preview caches.
+    void setAudioDecoder(media::NativeAudioDecoder* decoder) noexcept { decoder_ = decoder; }
+    bool mediaDecodeFailed() const noexcept { return mediaDecodeFailed_; }
+
 private:
     struct PreparedPitchBuffer {
         std::string sourcePath;
@@ -88,6 +93,8 @@ private:
 
     float masterVolume_{1.0f};
     bool limiterEnabled_{true};
+    bool mediaDecodeFailed_{false};
+    media::NativeAudioDecoder* decoder_{nullptr};
     LimiterState playbackLimiterState_{};
     std::unordered_map<std::string, AudioProcessingState> clipProcessingStates_;
     std::mutex pitchBufferMutex_;

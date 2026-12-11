@@ -47,8 +47,10 @@ Build the desktop binary and its regression tests from the repository root using
 ```sh
 cmake -S app -B /path/to/build
 cmake --build /path/to/build --target catchim_app catchim_tests catchim_vecp_regression
-ctest --test-dir /path/to/build -R '^(CatchimCoreTests|CatchimVecpDesktop)$' --output-on-failure
+ctest --test-dir /path/to/build -R '^Catchim(CoreTests|VecpDesktop|VecpExport)$' --output-on-failure
 ```
+
+On Linux, install the development packages for libavformat, libavcodec, libavutil, libswscale and libswresample to enable native media decoding. For VECP MP4 export, put FFmpeg with libx264 and AAC support and ffprobe on PATH. `CatchimVecpExport` is registered when a native video and audio decoder is built.
 
 Launch the native `Catchim` executable with `--vecp` to enable a private local socket for the current desktop session. Open a project in Catchim, connect to the address printed after `VECP_SOCKET=`, and send VECP JSON Lines. The app uses a Unix-domain socket on Unix and a named pipe on Windows. It accepts one same-user connection at a time.
 
@@ -62,3 +64,14 @@ Send `capabilities` and `timeline.inspect` to get the supported subset, project 
 The editor paints the split through its usual timeline callbacks. Use the app's Undo shortcut to restore the original clip. Undo, redo, scene changes and UI edits invalidate earlier desktop revisions. Reinspect after reconnecting. Capability negotiation and the request envelope are shared with the headless runtime. The desktop adapter supports one Split or Trim per batch and exposes native tracks and clip timing in 120,000 ticks per second. It currently accepts forward, 1× video without keyframes. Desktop Trim shrinks a clip in place, preserving other clips’ positions. Headless recording replay into Qt remains a separate milestone.
 
 To exercise the socket with a generated MP4, widget selection, the actual Undo shortcut and manual Split, run `ctest --test-dir <native-build-dir> -R '^CatchimVecpDesktop$' --output-on-failure` after building the `catchim_vecp_regression` target in a native Qt build. FFmpeg must be on PATH.
+
+
+### Export the active desktop scene
+
+Send `export.video` with the current revision, a new MP4 path and even output dimensions. For example:
+
+```json
+{"protocol":"VECP","version":"0.1","request":{"type":"export.video","expected_revision":4,"path":"/tmp/new-edit.mp4","width":1280,"height":720}}
+```
+
+The socket replies after the Qt worker renders, encodes and verifies the file. The export uses the active scene at the requested revision. You can keep editing while it runs. The result's `source_revision` is the exported revision and the envelope's `revision` is the current desktop revision. Cancel by disconnecting. The destination must support hard links so publication never replaces an existing file.

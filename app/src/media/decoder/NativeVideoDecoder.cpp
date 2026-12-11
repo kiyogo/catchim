@@ -1,4 +1,7 @@
 #include "NativeVideoDecoder.h"
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+#include "FfmpegDecoder.h"
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -99,6 +102,10 @@ struct NativeVideoDecoder::D3D11Context {};
 static std::atomic<uint32_t> nextBrowserStreamId{0};
 #endif
 struct NativeVideoDecoder::SourceReaderContext {
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    std::unique_ptr<FfmpegVideoReader> ffmpeg;
+    uint64_t lastUsed{0};
+#endif
 #if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
     uint32_t browserStreamId{++nextBrowserStreamId}, browserCache{0}, browserSequence{0};
     bool browserPlaying{false};
@@ -834,7 +841,26 @@ bool NativeVideoDecoder::getFrame(
     }
 #endif
 
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    auto reader = readers_.find(readerKey);
+    if (reader == readers_.end()) {
+        auto context = std::make_shared<SourceReaderContext>();
+        context->ffmpeg = FfmpegVideoReader::open(path);
+        if (!context->ffmpeg) return false;
+        constexpr std::size_t maxReaders = 8;
+        if (readers_.size() >= maxReaders) {
+            const auto oldest = std::min_element(readers_.begin(), readers_.end(),
+                [](const auto& a, const auto& b) { return a.second->lastUsed < b.second->lastUsed; });
+            readers_.erase(oldest);
+        }
+        reader = readers_.emplace(readerKey, std::move(context)).first;
+    }
+    reader->second->lastUsed = ++readerClock_;
+    return reader->second->ffmpeg->frame(timestampSec, previewWidth_, previewHeight_,
+                                         outWidth, outHeight, outRgba, originalWidth, originalHeight);
+#else
     return false;
+#endif
 }
 
 } // namespace catchim::media

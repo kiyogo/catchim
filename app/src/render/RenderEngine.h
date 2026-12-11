@@ -25,6 +25,8 @@ public:
         core::TimelineTime time
     );
 
+    bool mediaDecodeFailed() const noexcept { return mediaDecodeFailed_; }
+
     const CompositorOutput& lastRenderedFrame() const noexcept {
         return compositor_.getOutput();
     }
@@ -33,6 +35,7 @@ private:
     Compositor compositor_;
     media::NativeVideoDecoder* decoder_{nullptr};
     bool fitSourceToOutput_{false};
+    bool mediaDecodeFailed_{false};
 };
 
 } // namespace catchim::render

@@ -39,6 +39,8 @@ Launch `Catchim --vecp`, get the clip's ID from VECP `timeline.inspect`, and use
   --checkpoint /path/to/cut-policy.pt --socket /tmp/catchim-vecp-... --clip CLIP_ID
 ```
 
+Add `--export /new/path/edit.mp4` to export the native revision created by the model in the same invocation. The client uses the current canvas dimensions by default. Use `--export-size 1280 720` to set the output dimensions explicitly.
+
 The client resolves the source from the selected clip's native observation. It submits exactly one edit for the checkpoint task and uses the observed revision, so an intervening UI edit yields a revision conflict. Use normal Undo to revert the applied edit. Trim preserves the placement of other clips. If the untouched edge is off the frame grid, it rounds inward to keep the emitted range inside the clip.
 
 ## Add pretrained visual context

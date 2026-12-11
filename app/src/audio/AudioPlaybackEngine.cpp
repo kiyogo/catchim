@@ -103,7 +103,8 @@ std::shared_ptr<const AudioBuffer> AudioPlaybackEngine::getPitchPreservedBuffer(
         }
     }
 
-    auto decoded = media::NativeAudioDecoder::instance().getAudioBuffer(sourcePath, sampleRate, 2);
+    auto& decoder = decoder_ ? *decoder_ : media::NativeAudioDecoder::instance();
+    auto decoded = decoder.getAudioBuffer(sourcePath, sampleRate, 2);
     if (!decoded || decoded->empty()) return nullptr;
 
     AudioBuffer source(2, sampleRate);
@@ -164,6 +165,7 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
     const media::MediaLibrary* mediaLibrary,
     bool incremental
 ) {
+    mediaDecodeFailed_ = false;
     if (sampleRate <= 0) sampleRate = 48000;
     size_t numFrames = static_cast<size_t>(std::round(duration.toSeconds() * sampleRate));
     if (numFrames == 0) {
@@ -275,7 +277,7 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
                 auto asset = mediaLibrary->findAsset(clip.mediaId());
                 if (asset && asset->hasAudio()) {
                     double windowStart = 0;
-                    auto& decoder = media::NativeAudioDecoder::instance();
+                    auto& decoder = decoder_ ? *decoder_ : media::NativeAudioDecoder::instance();
                     const double localStart = (overlapStart - clipStart).toSeconds();
                     const double localEnd = (overlapEnd - clipStart).toSeconds();
                     const auto sourceAt = [&](double local) {
@@ -348,6 +350,9 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
                         renderedRealAudio = true;
                     }
                 }
+                if (!asset || (asset->hasAudio() && !renderedRealAudio)) mediaDecodeFailed_ = true;
+            } else if (mediaLibrary && clip.type() == editor::ClipType::Audio) {
+                mediaDecodeFailed_ = true;
             }
 
             // Only the no-library test overload synthesizes a tone. Missing/silent

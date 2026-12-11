@@ -3,6 +3,8 @@
 #include <cmath>
 #include "audio/AudioPlaybackEngine.h"
 #include "media/decoder/NativeVideoDecoder.h"
+#include "media/decoder/NativeAudioDecoder.h"
+#include <optional>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QDataStream>
@@ -14,6 +16,9 @@
 #endif
 #if !defined(__EMSCRIPTEN__)
 #include <QProcess>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
 #endif
 #ifdef _WIN32
 #include <objbase.h>
@@ -34,7 +39,8 @@ ExportWorker::ExportWorker(
     const QString& savePath,
     QObject* parent,
     bool includeAudio,
-    qint64 videoBitrate
+    qint64 videoBitrate,
+    ContentPolicy contentPolicy
 )
     : QThread(parent)
     , project_(project)
@@ -47,6 +53,7 @@ ExportWorker::ExportWorker(
     , savePath_(savePath)
     , includeAudio_(includeAudio)
     , videoBitrate_(videoBitrate)
+    , contentPolicy_(contentPolicy)
 {
     for(const auto& asset:mediaLibrary.assets())mediaLibrary_.addAsset(std::make_shared<media::MediaAsset>(*asset));
 }
@@ -109,6 +116,35 @@ bool ExportWorker::tryDirectExport() {
     const bool success=process.exitStatus()==QProcess::NormalExit&&process.exitCode()==0;
     if(success)emit progressUpdated(totalFrames_,totalFrames_,totalFrames_*1000./std::max<qint64>(1,elapsed.elapsed()),100);
     emit exportFinished(success,success?savePath_:"Không thể xuất video. Xem nhật ký bộ mã hóa.");return true;
+}
+bool ExportWorker::verifyMp4() const {
+    QProcess probe;
+    probe.start("ffprobe", {"-v", "error", "-show_entries",
+        "stream=codec_type,codec_name,width,height,nb_frames,duration,sample_rate",
+        "-of", "json", savePath_});
+    if (!probe.waitForFinished(10000) || probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0) {
+        return false;
+    }
+    const auto streams = QJsonDocument::fromJson(probe.readAllStandardOutput()).object().value("streams").toArray();
+    if (streams.size() != (includeAudio_ ? 2 : 1)) return false;
+    bool hasVideo = false;
+    bool hasAudio = false;
+    for (const auto& value : streams) {
+        const auto stream = value.toObject();
+        const auto codec = stream.value("codec_name").toString();
+        const auto type = stream.value("codec_type").toString();
+        const auto duration = stream.value("duration").toString().toDouble();
+        const auto delta = std::abs(duration - totalFrames_ / fps_);
+        if (type == "video" && codec == "h264" &&
+            stream.value("width").toInt() == width_ && stream.value("height").toInt() == height_ &&
+            stream.value("nb_frames").toString().toInt() == totalFrames_ && delta < .002) {
+            hasVideo = true;
+        } else if (type == "audio" && codec == "aac" &&
+                   stream.value("sample_rate").toString().toInt() == 48000 && delta < .002) {
+            hasAudio = true;
+        }
+    }
+    return hasVideo && hasAudio == includeAudio_;
 }
 #endif
 
@@ -270,7 +306,8 @@ void ExportWorker::run() {
     emit exportFinished(true, "Video đã sẵn sàng để tải xuống.");
 #else
     if(cancelRequested_.load()){emit exportFinished(false,"Đã hủy xuất.");return;}
-    if(tryDirectExport())return;
+    const bool strict = contentPolicy_ == ContentPolicy::VerifyMedia;
+    if (!strict && tryDirectExport()) return;
 #ifdef _WIN32
     struct ComScope {
         HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -296,13 +333,19 @@ void ExportWorker::run() {
         header.writeRawData("RIFF",4);header<<quint32(36+byteCount);header.writeRawData("WAVEfmt ",8);
         header<<quint32(16)<<quint16(3)<<quint16(2)<<quint32(48000)<<quint32(48000*8)<<quint16(8)<<quint16(32);
         header.writeRawData("data",4);header<<quint32(byteCount);
+        std::optional<media::NativeAudioDecoder> audioDecoder;
         audio::AudioPlaybackEngine mixer;
+        if (strict) mixer.setAudioDecoder(&audioDecoder.emplace());
         const auto* timeline=project_.activeTimeline();
         if(!timeline){emit exportFinished(false,"Không có timeline để xuất.");return;}
         for(qint64 offset=0;offset<sampleFrames;offset+=48000) {
             if(cancelRequested_.load()){emit exportFinished(false,"Đã hủy xuất.");return;}
             const auto frames=std::min<qint64>(48000,sampleFrames-offset);
-            const auto pcm=mixer.renderAudioSlice(*timeline,core::TimelineTime::fromSeconds(static_cast<double>(offset)/48000),core::TimelineTime::fromSeconds(static_cast<double>(frames)/48000),48000,&mediaLibrary_);
+            const auto pcm=mixer.renderAudioSlice(*timeline,core::TimelineTime::fromSeconds(static_cast<double>(offset)/48000),core::TimelineTime::fromSeconds(static_cast<double>(frames)/48000),48000,&mediaLibrary_,strict);
+            if (strict && mixer.mediaDecodeFailed()) {
+                emit exportFinished(false, "A timeline audio stream could not be decoded.");
+                return;
+            }
             const qint64 bytes=frames*8;
             if(static_cast<qint64>(pcm.samples().size()*sizeof(float))!=bytes||wav.write(reinterpret_cast<const char*>(pcm.samples().data()),bytes)!=bytes){emit exportFinished(false,"Không thể ghi file mix âm thanh.");return;}
         }
@@ -338,6 +381,12 @@ void ExportWorker::run() {
             core::TimelineTime::fromSeconds(timeSec)
         );
 
+        if (strict && renderEngine.mediaDecodeFailed()) {
+            ffmpegProcess.kill();
+            ffmpegProcess.waitForFinished(3000);
+            emit exportFinished(false, "A visible timeline source could not be decoded.");
+            return;
+        }
         if (output.rgbaPixels.size() == static_cast<size_t>(width_ * height_ * 4)) {
             const char* dataPtr = reinterpret_cast<const char*>(output.rgbaPixels.data());
             qint64 toWrite = static_cast<qint64>(output.rgbaPixels.size());
@@ -401,7 +450,11 @@ void ExportWorker::run() {
     if (cancelRequested_.load()) {
         emit exportFinished(false, "Export cancelled.");
     } else if (ffmpegProcess.exitStatus() == QProcess::NormalExit && ffmpegProcess.exitCode() == 0) {
-        emit exportFinished(true, savePath_);
+        if (strict && !verifyMp4()) {
+            emit exportFinished(false, "The encoded MP4 did not match the expected video and audio streams.");
+        } else {
+            emit exportFinished(true, savePath_);
+        }
     } else {
         emit exportFinished(false, QString("FFmpeg exited with error code: %1").arg(ffmpegProcess.exitCode()));
     }

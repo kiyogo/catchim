@@ -67,6 +67,7 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
     }
     return {{"project", project.metadata().id.str()}, {"scene", project.currentSceneId().str()},
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
+            {"canvas", {{"width", project.settings().canvasSize.width}, {"height", project.settings().canvasSize.height}}},
             {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)},
             {"video_sources", std::move(videoSources)}};
 }
@@ -86,11 +87,12 @@ bool isPlainVideo(const editor::Clip& clip) {
            !clip.getParam("reversed", false) && clip.animationChannels().empty();
 }
 
-json DesktopSession::dispatch(std::string_view line, bool canEdit) {
-    const auto reply = [&](const char* key, json body) {
-        return json{{"protocol", "VECP"}, {"version", version},
-                    {"revision", engine_.editRevision()}, {key, std::move(body)}};
-    };
+json DesktopSession::reply(const char* key, json body) const {
+    return {{"protocol", "VECP"}, {"version", version},
+            {"revision", engine_.editRevision()}, {key, std::move(body)}};
+}
+
+DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     const auto error = [&](const char* code, const char* message) {
         return reply("error", {{"code", code}, {"message", message}});
     };
@@ -113,8 +115,9 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     const auto& type = request["type"];
     if (type == "capabilities" && fields(request, {"type"})) {
-        return reply("result", {{"backend", "catchim.desktop"},
-                                {"requests", {"capabilities", "timeline.inspect", "actions.apply"}},
+        auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply"});
+        if (exportAvailable_) requests.push_back("export.video");
+        return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
                                 {"actions", {"timeline.split", "timeline.trim"}}, {"max_batch", 1},
                                 {"max_line_bytes", maxRequestBytes}});
     }
@@ -122,6 +125,27 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     if (!timeline) return error("no_project", "Open a project first");
     if (type == "timeline.inspect" && fields(request, {"type"})) {
         return reply("result", inspect(engine_, *timeline, library_));
+    }
+    if (type == "export.video") {
+        if (!fields(request, {"type", "expected_revision", "path", "width", "height"}) ||
+            !request["expected_revision"].is_number_unsigned() || !request["path"].is_string() ||
+            !request["width"].is_number_unsigned() || !request["height"].is_number_unsigned()) {
+            return error("invalid_request", "Expected export.video with a revision, output path and dimensions");
+        }
+        const auto revision = request["expected_revision"].get<std::uint64_t>();
+        if (revision != engine_.editRevision()) {
+            return error("revision_conflict", "Inspect the current desktop timeline and retry");
+        }
+        if (!canEdit) return error("editor_busy", "Finish the native gesture or dialog before exporting");
+        if (!exportAvailable_) return error("render_failed", "Desktop MP4 export is unavailable");
+        const auto width = request["width"].get<std::uint64_t>();
+        const auto height = request["height"].get<std::uint64_t>();
+        auto path = request["path"].get<std::string>();
+        if (width < 2 || width > 4096 || width % 2 || height < 2 || height > 4096 || height % 2 ||
+            path.empty() || path.find('\0') != std::string::npos) {
+            return error("render_failed", "Use a new MP4 path and even dimensions in [2, 4096]");
+        }
+        return DesktopExport{revision, std::move(path), static_cast<int>(width), static_cast<int>(height)};
     }
     if (type != "actions.apply" || !fields(request, {"type", "expected_revision", "actions"}) ||
         !request["expected_revision"].is_number_unsigned() || !request["actions"].is_array()) {

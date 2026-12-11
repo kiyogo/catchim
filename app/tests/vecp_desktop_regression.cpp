@@ -1,5 +1,6 @@
 #include "editor/EditorEngine.h"
 #include "media/MediaLibrary.h"
+#include "media/decoder/NativeVideoDecoder.h"
 #include "media/probe/MediaProbe.h"
 #include "render/RenderEngine.h"
 #include "ui/MainWindow.h"
@@ -10,13 +11,17 @@
 
 #include <QApplication>
 #include <QDialog>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
+#include <cmath>
+#include <cstring>
 #include <iostream>
+#include <numbers>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <vector>
@@ -47,7 +52,7 @@ public:
         require(waitFor([&] { return socket_.state() == QLocalSocket::ConnectedState; }), "socket connection failed");
     }
 
-    json request(json body, bool fragmented = false) {
+    void send(json body, bool fragmented = false) {
         const auto wire = json{{"protocol", "VECP"}, {"version", "0.1"}, {"request", std::move(body)}}.dump();
         socket_.write(wire.data(), wire.size());
         if (fragmented) {
@@ -56,8 +61,16 @@ public:
             require(!socket_.canReadLine(), "incomplete JSON line received a reply");
         }
         socket_.write("\n", 1);
-        require(waitFor([&] { return socket_.canReadLine(); }), "VECP response timed out");
+    }
+
+    json receive(int timeoutMs = 3000) {
+        require(waitFor([&] { return socket_.canReadLine(); }, timeoutMs), "VECP response timed out");
         return json::parse(socket_.readLine().toStdString());
+    }
+
+    json request(json body, bool fragmented = false, int timeoutMs = 3000) {
+        send(std::move(body), fragmented);
+        return receive(timeoutMs);
     }
 
 private:
@@ -271,7 +284,7 @@ void run() {
             trimEvents[2]["operation"] == "redo" && trimEvents[2]["event_id"] == trimEvents[0]["event_id"],
             "only the manual mouse trim and its history should become training labels");
 }
-void runModel(const QString& python, const QString& policy, const QString& evaluation) {
+void runModel(const QString& python, const QString& policy, const QString& evaluation, const QString& output) {
     QFile evaluationFile(evaluation);
     require(evaluationFile.open(QIODevice::ReadOnly), "cannot read the model evaluation");
     const auto sample = json::parse(evaluationFile.readAll().toStdString());
@@ -290,6 +303,7 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
 
     const auto fps = sample.at("fps").get<int>();
     engine.project().settings().fps = {fps, 1};
+    engine.project().settings().canvasSize = {96, 64};
     const auto duration = TimelineTime::fromTicks(sample.at("frames").get<int>() * core::TICKS_PER_SECOND / fps);
     const auto expected = TimelineTime::fromTicks(heldOut.at("prediction_frame").get<int>() * core::TICKS_PER_SECOND / fps);
     auto* timeline = engine.activeTimeline();
@@ -302,8 +316,10 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
     vecp::LocalServer server(engine, library);
     require(server.start(), "could not start the model's desktop socket");
     QProcess process;
-    process.start(python, {policy, "apply", "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
-                           "--socket", server.address(), "--clip", QString::fromStdString(id.str())});
+    QStringList args{policy, "apply", "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
+                     "--socket", server.address(), "--clip", QString::fromStdString(id.str())};
+    if (!output.isEmpty()) args << "--export" << output;
+    process.start(python, args);
     require(process.waitForStarted(), "could not start the policy CLI");
     require(waitFor([&] { return process.state() == QProcess::NotRunning; }, 30000), "policy CLI timed out");
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
@@ -313,6 +329,12 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
     const auto& action = result.at("action");
     const auto type = action.at("type").get<std::string>();
     const auto& expectedAction = sample.at("executed_action");
+    if (!output.isEmpty()) {
+        const auto& exported = result.at("export").at("result");
+        require(exported.at("source_revision") == result.at("response").at("revision") &&
+                QFileInfo(output).size() > 0, "the policy did not export the edited native revision");
+        std::cout << "Trained model exported the native active scene to " << output.toStdString() << '\n';
+    }
     require(action.at("type") == expectedAction.at("type"), "checkpoint emitted a different editing action");
     if (type == "timeline.split") {
         const core::ClipId right(action.at("right").get<std::string>());
@@ -337,14 +359,174 @@ void runModel(const QString& python, const QString& policy, const QString& evalu
     std::cout << "Trained model applied " << type << " on held-out media through the Qt socket at frame "
               << heldOut.at("prediction_frame") << '\n';
 }
+QByteArray mediaCommand(const char* executable, const QStringList& args) {
+    QProcess process;
+    process.start(executable, args);
+    if (!process.waitForFinished(15000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        throw std::runtime_error(std::string(executable) + ": " + process.readAllStandardError().toStdString());
+    }
+    return process.readAllStandardOutput();
+}
+
+QByteArray fileContents(const QString& path) {
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "cannot read exported MP4");
+    return file.readAll();
+}
+
+void runExport() {
+    QTemporaryDir temp;
+    require(temp.isValid(), "unable to create the export fixture folder");
+    const auto outputDir = qEnvironmentVariable("KIYOEDIT_NATIVE_DEMO_DIR", temp.path());
+    require(QDir(outputDir).exists() && QDir(outputDir).isEmpty(), "export fixture folder must be empty");
+    const QDir dir(outputDir);
+    const auto red = dir.filePath("red.mp4");
+    const auto blue = dir.filePath("blue.mp4");
+    const auto music = dir.filePath("music.wav");
+    const auto output = dir.filePath("output.mp4");
+
+    const auto makeVideo = [](const QString& path, const QString& color, int pitch) {
+        mediaCommand("ffmpeg", {"-v", "error", "-nostdin", "-f", "lavfi", "-i",
+            "color=c=" + color + ":s=96x64:r=24:d=2", "-f", "lavfi", "-i",
+            QString("sine=frequency=%1:sample_rate=44100:duration=2").arg(pitch),
+            "-c:v", "libx264", "-threads:v", "1", "-c:a", "aac", path});
+    };
+    makeVideo(red, "red", 440);
+    makeVideo(blue, "blue", 660);
+    mediaCommand("ffmpeg", {"-v", "error", "-nostdin", "-f", "lavfi", "-i",
+        "sine=frequency=880:sample_rate=48000:duration=2.5", music});
+
+    editor::EditorEngine engine;
+    media::MediaLibrary library;
+    auto& project = engine.project();
+    project.settings().canvasSize = {96, 64};
+    project.settings().fps = {24, 1};
+    auto* timeline = engine.activeTimeline();
+    auto add = [&](const QString& path, const char* clipId, editor::ClipType type,
+                   const core::TrackId& track, double start, double duration) {
+        auto asset = media::MediaProbe::probe(std::filesystem::path(path.toStdU16String()));
+        require(asset.ok() && asset.value()->hasAudio(), "test asset did not have an audio stream");
+        library.addAsset(asset.value());
+        editor::Clip clip(core::ClipId(clipId), type, clipId, TimelineTime::fromSeconds(start),
+                          TimelineTime::fromSeconds(duration));
+        clip.setMediaId(asset.value()->id());
+        clip.setSourceDuration(asset.value()->duration());
+        require(engine.addClip(track, std::move(clip)), "could not insert a test media clip");
+    };
+    const auto main = timeline->mainTrack().id();
+    const auto bed = timeline->addTrack(editor::TrackType::Audio, "Music").id();
+    add(red, "red", editor::ClipType::Video, main, 0, 1.5);
+    add(blue, "blue", editor::ClipType::Video, main, 1.5, 1);
+    add(music, "bed", editor::ClipType::Audio, bed, 0, 2.5);
+
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not start the export socket");
+    Client client(server.address());
+    const auto initial = client.request({{"type", "timeline.inspect"}});
+    const auto requests = client.request({{"type", "capabilities"}}).at("result").at("requests");
+    require(std::find(requests.begin(), requests.end(), "export.video") != requests.end(),
+            "native export capability unavailable");
+    const auto trim = client.request({{"type", "actions.apply"}, {"expected_revision", initial["revision"]},
+        {"actions", json::array({{{"type", "timeline.trim"}, {"clip", "red"},
+                                  {"source", {{"start", 12}, {"end", 36}}}}})}});
+    require(trim.contains("result"), "could not commit the edit before export");
+    auto request = json{{"type", "export.video"}, {"expected_revision", initial["revision"]},
+        {"path", output.toStdString()}, {"width", 96}, {"height", 64}};
+    require(client.request(request)["error"]["code"] == "revision_conflict" && !QFile::exists(output),
+            "stale export unexpectedly wrote a file");
+    request["expected_revision"] = trim["revision"];
+    client.send(request);
+    require(waitFor([&] { return !dir.entryList({".kiyoedit-*"}, QDir::Dirs | QDir::Hidden).isEmpty(); }),
+            "export never staged its snapshot while the editor was interactive");
+    timeline->findTrack(bed)->setMuted(true);
+    engine.notifyTimelineChanged();
+    auto encoded = client.receive(30000);
+    if (!encoded.contains("result")) throw std::runtime_error(encoded.dump());
+    require(encoded["result"]["duration_frames"] == 60 && encoded["result"]["source_revision"] == trim["revision"] &&
+            encoded["revision"] == engine.editRevision() && encoded["revision"] != trim["revision"],
+            "export revision or frame count differs from the native snapshot");
+
+    const auto rgb = mediaCommand("ffmpeg", {"-v", "error", "-i", output, "-an",
+        "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"});
+    require(rgb.size() == 60 * 96 * 64 * 3, "could not decode each exported frame");
+    auto channel = [&](int frame, int index) {
+        return static_cast<unsigned char>(rgb[3 * (frame * 96 * 64 + 32 * 96 + 48) + index]);
+    };
+    require(channel(5, 0) < 15 && channel(5, 1) < 15 && channel(5, 2) < 15,
+            "trimmed gap should show the canvas background");
+    require(channel(20, 0) > 220 && channel(20, 2) < 25, "first trimmed source is missing");
+    require(channel(45, 0) < 25 && channel(45, 2) > 220, "second video source is missing");
+
+    const auto pcm = mediaCommand("ffmpeg", {"-v", "error", "-i", output, "-vn", "-ac", "1", "-f", "f32le", "pipe:1"});
+    require(pcm.size() >= 120000 * 4, "could not decode the whole mixed audio track");
+    auto amplitude = [&](int start, int pitch) {
+        double sine = 0, cosine = 0;
+        for (int i = 0; i < 4800; ++i) {
+            float sample;
+            std::memcpy(&sample, pcm.constData() + (start + i) * sizeof(float), sizeof(float));
+            const auto phase = 2 * std::numbers::pi * pitch * i / 48000;
+            sine += sample * std::sin(phase);
+            cosine += sample * std::cos(phase);
+        }
+        return std::hypot(sine, cosine) / 2400;
+    };
+    require(amplitude(4800, 440) < .01 && amplitude(4800, 880) > .03,
+            "trimmed audio gap or music timeline is wrong");
+    require(amplitude(38400, 440) > .03 && amplitude(38400, 880) > .03 &&
+            amplitude(86400, 660) > .03 && amplitude(86400, 880) > .03,
+            "export must keep the snapshot's source audio and music after a later edit");
+
+    timeline->findTrack(bed)->setMuted(false);
+    engine.notifyTimelineChanged();
+    request["expected_revision"] = engine.editRevision();
+    require(amplitude(110400, 660) > .03 && amplitude(110400, 880) > .03,
+            "the last audio slice lost a source after seeking");
+
+    // Exercise a forward seek beyond the playback cache and a backward scrub.
+    media::NativeVideoDecoder decoder;
+    const auto exportedPath = std::filesystem::path(output.toStdU16String());
+    int width = 0, height = 0;
+    std::vector<uint8_t> pixels;
+    auto center = [&](int channel) { return pixels[4 * (32 * width + 48) + channel]; };
+    require(decoder.getFrame(exportedPath, .2, width, height, pixels), "decoder could not read the first interval");
+    require(decoder.getFrame(exportedPath, 2.4, width, height, pixels) && center(2) > 220,
+            "decoder forward seek did not reach the blue clip");
+    require(decoder.getFrame(exportedPath, .8, width, height, pixels) && center(0) > 220,
+            "decoder backward seek did not reach the red clip");
+
+    const auto original = fileContents(output);
+    require(client.request(request)["error"]["code"] == "render_failed" && fileContents(output) == original,
+            "renderer replaced an existing file");
+    const auto moved = dir.filePath("unavailable.mp4");
+    require(QFile::rename(blue, moved), "could not simulate an offline video");
+    const auto failed = dir.filePath("failed.mp4");
+    request["path"] = failed.toStdString();
+    const auto rejected = client.request(request, false, 30000);
+    require(QFile::rename(moved, blue), "could not restore the video fixture");
+    require(rejected["error"]["code"] == "render_failed" && !QFile::exists(failed),
+            "an unreadable source must fail before the MP4 is published");
+    const auto movedAudio = dir.filePath("unavailable.wav");
+    require(QFile::rename(music, movedAudio), "could not simulate an offline audio track");
+    const auto rejectedAudio = client.request(request, false, 30000);
+    require(QFile::rename(movedAudio, music), "could not restore the audio fixture");
+    require(rejectedAudio["error"]["code"] == "render_failed" && !QFile::exists(failed),
+            "an offline audio track must fail even after a previous export decoded it");
+    require(dir.entryList({".kiyoedit-*"}, QDir::Dirs | QDir::Hidden).isEmpty(),
+            "the renderer left a temporary directory");
+    std::cout << "Native VECP MP4 export, actual frames, mixed audio and source errors verified\n";
+}
 } // namespace
 
 int main(int argc, char* argv[]) {
     QApplication application(argc, argv);
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--export") {
+            runExport();
+            return 0;
+        }
         run();
-        if (argc == 4) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
-                                QString::fromLocal8Bit(argv[3]));
+        if (argc == 4 || argc == 5) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
+            QString::fromLocal8Bit(argv[3]), argc == 5 ? QString::fromLocal8Bit(argv[4]) : QString{});
         std::cout << "VECP local socket, native Split, Trim and Undo verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

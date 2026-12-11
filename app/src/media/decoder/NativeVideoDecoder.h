@@ -57,6 +57,9 @@ private:
     int previewWidth_{0},previewHeight_{0};
     bool playbackMode_{false};
     Statistics statistics_;
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    uint64_t readerClock_{0};
+#endif
 };
 
 } // namespace catchim::media

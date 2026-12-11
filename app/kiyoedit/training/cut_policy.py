@@ -442,7 +442,8 @@ class DesktopClient:
             self.socket.close()
             raise
 
-    def request(self, body):
+    def request(self, body, timeout=10):
+        self.socket.settimeout(timeout)
         self.stream.write((json.dumps(envelope(body)) + "\n").encode())
         self.stream.flush()
         response = json.loads(self.stream.readline())
@@ -493,13 +494,27 @@ def edit_action(task, clip, segment, cut, duration_ticks):
     return {"type": "timeline.trim", "clip": clip, "source": {"start": start_frame, "end": end_frame}}
 
 
-def apply_desktop(checkpoint, address, clip_id):
+def apply_desktop(checkpoint, address, clip_id, output=None, export_size=None):
+    if output is not None:
+        output = output.absolute()
+        if output.suffix.lower() != ".mp4" or not output.parent.is_dir() or os.path.lexists(output):
+            raise ValueError("Use a new .mp4 path in an existing directory")
     with DesktopClient(address) as client:
+        if output is not None:
+            capabilities = client.request({"type": "capabilities"})["result"]
+            if "export.video" not in capabilities["requests"]:
+                raise ValueError("This desktop build does not advertise native MP4 export")
         observation = client.request({"type": "timeline.inspect"})
         timeline = observation["result"]
         fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
         if timeline["ticks_per_second"] != TICKS:
             raise ValueError("Unexpected desktop timebase")
+        if output is not None:
+            canvas = timeline["canvas"]
+            width, height = export_size or (canvas["width"] + canvas["width"] % 2,
+                                           canvas["height"] + canvas["height"] % 2)
+            if any(side < 2 or side > 4096 or side % 2 for side in (width, height)):
+                raise ValueError("Choose even export dimensions between 2 and 4096")
         clip = next((c for track in timeline["tracks"] for c in track["clips"] if c["id"] == clip_id), None)
         if clip is None or clip["type"] != "video":
             raise ValueError("Select a video clip in the active scene")
@@ -514,7 +529,17 @@ def apply_desktop(checkpoint, address, clip_id):
         action = edit_action(state.get("task", "split"), clip_id, segment, at, duration)
         response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
                                    "actions": [action]})
-        return {"action": action, "response": response}
+        result = {"action": action, "response": response}
+        if output is not None:
+            try:
+                result["export"] = client.request(
+                    {"type": "export.video", "expected_revision": response["revision"],
+                     "path": str(output), "width": width, "height": height},
+                    timeout=None,
+                )
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Edit committed at revision {response['revision']}. Export failed: {error}") from error
+        return result
 
 
 def main():
@@ -536,6 +561,8 @@ def main():
     apply.add_argument("--checkpoint", type=Path, required=True)
     apply.add_argument("--socket", required=True)
     apply.add_argument("--clip", required=True)
+    apply.add_argument("--export", type=Path, metavar="NEW_MP4", help="Export the edited native timeline")
+    apply.add_argument("--export-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     args = parser.parse_args()
     try:
         if args.command == "train":
@@ -546,7 +573,9 @@ def main():
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         else:
-            result = apply_desktop(args.checkpoint, args.socket, args.clip)
+            if args.export_size is not None and args.export is None:
+                raise ValueError("--export-size requires --export")
+            result = apply_desktop(args.checkpoint, args.socket, args.clip, args.export, args.export_size)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"KiyoEdit: {error}\n")

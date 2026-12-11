@@ -134,6 +134,7 @@ const CompositorOutput& RenderEngine::renderFrame(
     const media::MediaLibrary& mediaLibrary,
     core::TimelineTime time
 ) {
+    mediaDecodeFailed_ = false;
     // 1. Clear background
     const auto& bg = project.settings().background;
     uint8_t r = 0, g = 0, b = 0;
@@ -475,6 +476,9 @@ const CompositorOutput& RenderEngine::renderFrame(
         }
 
         if (!decoded) {
+            if (clip.type() == editor::ClipType::Video || clip.type() == editor::ClipType::Image) {
+                mediaDecodeFailed_ = true;
+            }
             layer.rgbaPixels.assign(layer.sourceWidth * layer.sourceHeight * 4, 0);
         }
 

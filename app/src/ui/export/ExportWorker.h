@@ -18,6 +18,8 @@ namespace catchim::ui {
 class ExportWorker : public QThread {
     Q_OBJECT
 public:
+    enum class ContentPolicy { PreviewFallbacks, VerifyMedia };
+
     ExportWorker(
         const editor::Project& project,
         const media::MediaLibrary& mediaLibrary,
@@ -30,7 +32,8 @@ public:
         const QString& savePath,
         QObject* parent = nullptr,
         bool includeAudio = false,
-        qint64 videoBitrate = 0
+        qint64 videoBitrate = 0,
+        ContentPolicy contentPolicy = ContentPolicy::PreviewFallbacks
     );
     ~ExportWorker() override;
 
@@ -47,6 +50,7 @@ protected:
 private:
 #if !defined(__EMSCRIPTEN__)
     bool tryDirectExport();
+    bool verifyMp4() const;
 #endif
     editor::Project project_;
     media::MediaLibrary mediaLibrary_;
@@ -59,6 +63,7 @@ private:
     QString savePath_;
     bool includeAudio_{false};
     qint64 videoBitrate_{0};
+    ContentPolicy contentPolicy_;
 
     std::atomic<bool> cancelRequested_{false};
 };
