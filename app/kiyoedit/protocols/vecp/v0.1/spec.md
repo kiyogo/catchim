@@ -1,6 +1,6 @@
 # VECP 0.1
 
-VECP is the communication contract between editing clients, including future neural policies, and an editor runtime. This version defines a local JSON transport and a single-sequence timeline. Capabilities describe the runtime's supported action vocabulary. Model training, model architecture, and external editor bridges have independent lifecycles.
+VECP is the communication contract between editing clients, including future neural policies, and an editor runtime. This version defines local JSON transports and a reference single-sequence timeline. Capabilities describe the runtime's supported action vocabulary. Model training, model architecture, and external editor bridges have independent lifecycles.
 
 ## Transport
 
@@ -72,3 +72,12 @@ A recording object has `protocol`, `version`, `fps` and an ordered `events` arra
 ## Local export
 
 This transport is meant for a local caller authorized to read the named source files and write into the chosen output directory. It exposes no network listener. The renderer calls FFmpeg directly, restricts input protocols to local files and restricts supported demuxers. Output uses H.264 video and AAC audio in MP4 with aspect-preserving scaling and padding. The runtime probes the encoded frame count and stream durations before publishing the file. It stages output in the destination directory and publishes only to a new path. Existing projects, media and output files are never replaced.
+
+
+## Native desktop adapter
+
+The Qt editor can opt in to a same-user local socket with `--vecp`. The socket accepts one client at a time, uses the same JSON Lines envelope, and limits input lines to 64 KiB including the newline. It reports `backend: "catchim.desktop"` in capabilities, which lists the supported subset of the protocol.
+
+Desktop `timeline.inspect` returns project and active-scene IDs, frame rate, ticks per second, and native tracks with clip IDs, type, media ID, start, duration and source in-point. Timing fields ending in `_ticks` are in the native timebase. A desktop revision is an opaque integer for the current process. It changes when the editor publishes a timeline or project change. Use the latest observed value and reacquire it after reconnecting.
+
+Desktop `actions.apply` accepts exactly one `timeline.split` per batch. `at` is still clip-relative at the project FPS. The adapter converts it to the nearest native tick and calls the native Split command, which keeps the requested right ID across Undo and Redo. The result returns both IDs. The adapter accepts video at forward 1× speed without keyframes and applies the editor's placement and edit constraints. It reports `editor_busy` while a mouse gesture or modal dialog is active. The Qt app owns project state and command history, including normal Undo and Redo.

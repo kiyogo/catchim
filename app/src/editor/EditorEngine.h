@@ -8,6 +8,7 @@
 #include "core/errors/Errors.h"
 #include <vector>
 #include <unordered_set>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -30,10 +31,12 @@ public:
     Timeline* activeTimeline() noexcept { return project_.activeTimeline(); }
     const Timeline* activeTimeline() const noexcept { return project_.activeTimeline(); }
 
+    std::uint64_t editRevision() const noexcept { return editRevision_; }
+
     // History
     CommandHistory& history() noexcept { return history_; }
     const CommandHistory& history() const noexcept { return history_; }
-    bool undo() { return history_.undo(); }
+    bool undo();
     bool redo() { return history_.redo(); }
     bool canUndo() const noexcept { return history_.canUndo(); }
     bool canRedo() const noexcept { return history_.canRedo(); }
@@ -59,7 +62,8 @@ public:
     bool moveClip(const core::ClipId& clipId, const core::TrackId& targetTrackId, core::TimelineTime targetTime);
     bool trimClipStart(const core::ClipId& clipId, core::TimelineTime newStartTime);
     bool trimClipEnd(const core::ClipId& clipId, core::TimelineTime newDuration);
-    bool splitClip(const core::ClipId& clipId, core::TimelineTime splitTime);
+    bool splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,
+                   std::optional<core::ClipId> rightId = std::nullopt);
     bool splitAtPlayhead();
     bool splitLeftAtPlayhead();
     bool splitRightAtPlayhead();
@@ -90,6 +94,7 @@ public:
     void notifySelectionChanged();
 
 private:
+    std::uint64_t editRevision_{0};
     Project project_;
     CommandHistory history_;
     PlaybackController playback_;

@@ -2,7 +2,7 @@
 
 KiyoEdit Core is the Rust protocol and timeline runtime for the native desktop editor. Its headless `kiyoedit` executable accepts VECP 0.1 over stdin and returns observations, action acknowledgements and structured errors on stdout. The command caller supplies editing decisions. See the [VECP 0.1 specification](protocols/vecp/v0.1/spec.md) for action semantics and conformance rules.
 
-The Qt application and its existing project format are separate from this headless entry point. This milestone covers the runtime and render path. Qt timeline integration, capture of human edits, vision, inference and model training are later milestones.
+The headless runtime has its own project state and render path. The native Qt adapter below controls the open desktop project through the editor’s own timeline and history. Capture of human edits, vision, inference and model training are later milestones.
 
 ## Build and test
 
@@ -39,3 +39,18 @@ Each command returns one JSON line. Check the response's `error` field and curre
 - Import selects the first video stream excluding attached artwork and the first audio stream. Inputs need a supported local container and a primary stream with a known duration. Keep the referenced files stable. Recordings contain paths and metadata without the media bytes or content hashes.
 - Undo keeps one timeline snapshot per committed edit batch. The renderer opens an input per placed clip and decodes from the beginning to normalize frame timing. Both are appropriate for small projects. Large histories, long media, proxy rendering and GPU throughput still need profiling and dedicated work.
 - The FFmpeg adapter publishes verified H.264/AAC MP4 files to new paths. C++/Qt integration, existing project import and MLT are outside the current adapter.
+
+## Control the native Qt timeline
+
+Launch the native `Catchim` executable with `--vecp` to enable a private local socket for the current desktop session. Open a project in Catchim, connect to the address printed after `VECP_SOCKET=`, and send VECP JSON Lines. The app uses a Unix-domain socket on Unix and a named pipe on Windows. It accepts one same-user connection at a time.
+
+Send `capabilities` and `timeline.inspect` to get the supported subset, project frame rate, active-scene tracks and clip IDs. Then send an `actions.apply` request with the observed `revision`. Use a video clip ID from the observation, a frame offset inside that clip, and an unused right clip ID.
+
+```json
+{"protocol":"VECP","version":"0.1","request":{"type":"timeline.inspect"}}
+{"protocol":"VECP","version":"0.1","request":{"type":"actions.apply","expected_revision":3,"actions":[{"type":"timeline.split","clip":"existing-clip-id","at":45,"right":"split-right"}]}}
+```
+
+The editor paints the split through its usual timeline callbacks. Use the app's Undo shortcut to restore the original clip. Undo, redo, scene changes and UI edits invalidate earlier desktop revisions. Reinspect after reconnecting. Capability negotiation and the request envelope are shared with the headless runtime. The desktop adapter supports one Split per batch and exposes native tracks and clip timing in 120,000 ticks per second. It currently accepts forward, 1× video without keyframes. Desktop trim, capture of human edits, and headless recording replay into Qt remain separate milestones.
+
+To exercise the socket with a generated MP4, widget selection, the actual Undo shortcut and manual Split, run `ctest --test-dir <native-build-dir> -R '^CatchimVecpDesktop$' --output-on-failure` after building the `catchim_vecp_regression` target in a native Qt build. FFmpeg must be on PATH.

@@ -685,6 +685,15 @@ add_library(catchim_storage STATIC
 )
 target_link_libraries(catchim_storage PUBLIC catchim_editor)
 
+if(NOT EMSCRIPTEN)
+    add_library(catchim_vecp STATIC src/vecp/DesktopSession.cpp)
+    target_link_libraries(catchim_vecp PUBLIC catchim_editor nlohmann_json::nlohmann_json)
+    if(HAVE_QT6)
+        target_sources(catchim_vecp PRIVATE src/vecp/LocalServer.cpp)
+        target_link_libraries(catchim_vecp PUBLIC Qt6::Core Qt6::Gui Qt6::Network)
+    endif()
+endif()
+
 # App target (CLI / Desktop executable)
 if(HAVE_QT6)
     add_library(catchim_ui STATIC
@@ -823,6 +832,7 @@ if(HAVE_QT6)
     endif()
     if(NOT EMSCRIPTEN)
         set_target_properties(catchim_app PROPERTIES OUTPUT_NAME "Catchim")
+        target_link_libraries(catchim_app PRIVATE catchim_vecp)
     endif()
     target_link_libraries(catchim_app PRIVATE catchim_ui catchim_storage catchim_export)
 else()

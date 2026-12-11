@@ -118,10 +118,12 @@ bool TrimClipCommand::undo() {
 }
 
 // --- SplitClipCommand ---
-SplitClipCommand::SplitClipCommand(Timeline& timeline, core::ClipId clipId, core::TimelineTime splitTime)
+SplitClipCommand::SplitClipCommand(Timeline& timeline, core::ClipId clipId,
+                                   core::TimelineTime splitTime, std::optional<core::ClipId> rightId)
     : timeline_(timeline)
     , clipId_(std::move(clipId))
     , splitTime_(splitTime)
+    , rightId_(std::move(rightId))
 {
 }
 
@@ -130,27 +132,21 @@ bool SplitClipCommand::execute() {
     if (!clip) return false;
     prevDuration_ = clip->duration();
 
-    auto [leftId, rightId] = timeline_.splitClip(clipId_, splitTime_);
+    auto [leftId, rightId] = timeline_.splitClip(clipId_, splitTime_, rightId_);
     if (rightId.has_value()) {
-        createdRightClipId_ = rightId;
+        rightId_ = std::move(rightId);
         return true;
     }
     return false;
 }
 
 bool SplitClipCommand::undo() {
-    if (!createdRightClipId_.has_value()) return false;
+    if (!rightId_ || !timeline_.findClip(clipId_)) return false;
+    if (!timeline_.removeClip(*rightId_)) return false;
 
-    // Remove right clip
-    timeline_.removeClip(*createdRightClipId_);
-
-    // Restore left clip duration
-    Clip* leftClip = timeline_.findClip(clipId_);
-    if (leftClip) {
-        leftClip->setDuration(prevDuration_);
-        return true;
-    }
-    return false;
+    // Removing from the same track invalidates pointers to its clips.
+    timeline_.findClip(clipId_)->setDuration(prevDuration_);
+    return true;
 }
 
 } // namespace catchim::editor

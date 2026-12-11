@@ -223,7 +223,8 @@ bool Timeline::trimClipEnd(const core::ClipId& clipId, core::TimelineTime newDur
 
 std::pair<std::optional<core::ClipId>, std::optional<core::ClipId>> Timeline::splitClip(
     const core::ClipId& clipId,
-    core::TimelineTime splitTime
+    core::TimelineTime splitTime,
+    std::optional<core::ClipId> requestedRightId
 ) {
     Track* track = findTrackContainingClip(clipId);
     if (!track) return {std::nullopt, std::nullopt};
@@ -238,8 +239,8 @@ std::pair<std::optional<core::ClipId>, std::optional<core::ClipId>> Timeline::sp
     core::TimelineTime leftDuration = splitTime - clip->startTime();
     core::TimelineTime rightDuration = clip->endTime() - splitTime;
 
-    // Right clip gets new id
-    core::ClipId rightId = core::ClipId::generate();
+    core::ClipId rightId = requestedRightId ? *requestedRightId : core::ClipId::generate();
+    if (rightId.isEmpty() || findClip(rightId)) return {std::nullopt, std::nullopt};
     Clip rightClip = clip->clone(rightId);
     rightClip.setStartTime(splitTime);
     rightClip.setDuration(rightDuration);

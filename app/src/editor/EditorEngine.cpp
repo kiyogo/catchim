@@ -19,6 +19,16 @@ EditorEngine::EditorEngine()
     });
 }
 
+bool EditorEngine::undo() {
+    if (!history_.undo()) return false;
+    const auto* timeline = activeTimeline();
+    const auto removed = std::erase_if(selectedClipIds_, [timeline](const core::ClipId& id) {
+        return !timeline || !timeline->findClip(id);
+    });
+    if (removed) notifySelectionChanged();
+    return true;
+}
+
 void EditorEngine::newProject(std::string name) {
     project_ = Project(std::move(name));
     history_.clear();
@@ -187,11 +197,12 @@ bool EditorEngine::trimClipEnd(const core::ClipId& clipId, core::TimelineTime ne
     return false;
 }
 
-bool EditorEngine::splitClip(const core::ClipId& clipId, core::TimelineTime splitTime) {
+bool EditorEngine::splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,
+                             std::optional<core::ClipId> rightId) {
     Timeline* tl = activeTimeline();
     if (!tl) return false;
 
-    auto cmd = std::make_unique<SplitClipCommand>(*tl, clipId, splitTime);
+    auto cmd = std::make_unique<SplitClipCommand>(*tl, clipId, splitTime, std::move(rightId));
     if (history_.execute(std::move(cmd))) {
         project_.setDirty(true);
         return true;
@@ -395,10 +406,12 @@ bool EditorEngine::toggleSourceAudioSeparation() {
 }
 
 void EditorEngine::notifyProjectChanged() {
+    ++editRevision_;
     if (onProjectChanged_) onProjectChanged_();
 }
 
 void EditorEngine::notifyTimelineChanged() {
+    ++editRevision_;
     playback_.setDuration(project_.totalDuration());
     if (onTimelineChanged_) onTimelineChanged_();
 }

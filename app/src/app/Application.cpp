@@ -4,10 +4,14 @@
 #include "editor/project/ProjectDiagnostics.h"
 #include "export/StillImageExporter.h"
 #include <iostream>
+#include <optional>
 #include <string_view>
 
 #if defined(HAVE_QT6)
 #include <QApplication>
+#if !defined(__EMSCRIPTEN__)
+#include "vecp/LocalServer.h"
+#endif
 #include "ui/MainWindow.h"
 #include "ui/theme/Theme.h"
 #if defined(HAVE_QT6_WEBENGINE)
@@ -60,6 +64,7 @@ void Application::shutdownSubsystems() {
 }
 
 int Application::run() {
+    bool enableVecp = false;
     for (int i = 1; i < argc_; ++i) {
         std::string_view arg = argv_[i];
         if (arg == "--help" || arg == "-h") {
@@ -67,11 +72,15 @@ int Application::run() {
                       << "Usage: catchim_app [options]\n\n"
                       << "Options:\n"
                       << "  --help, -h                         Show this help message\n"
+                      << "  --vecp                             Enable a local VECP socket in the native Qt editor\n"
                       << "  --version, -v                      Display engine & project schema version\n"
                       << "  --diagnose <project.json>          Run diagnostics on project file\n"
                       << "  --render-frame <proj> <time> <out> Render still frame at timestamp to BMP\n"
                       << std::endl;
             return 0;
+        }
+        if (arg == "--vecp") {
+            enableVecp = true;
         }
         if (arg == "--version" || arg == "-v") {
             std::cout << "Catchim Video Editor v0.1.0\n"
@@ -119,6 +128,13 @@ int Application::run() {
         }
     }
 
+#if !defined(HAVE_QT6) || defined(__EMSCRIPTEN__)
+    if (enableVecp) {
+        std::cerr << "--vecp requires the native Qt editor\n";
+        return 1;
+    }
+#endif
+
 #if defined(HAVE_QT6)
     QApplication qtApp(argc_, argv_);
     qtApp.setApplicationName("Catchim");
@@ -130,7 +146,7 @@ int Application::run() {
     // Apply theme & palette from configuration
     ui::Theme::instance().setTheme(config_.theme == "light" ? ui::ThemeMode::Light : ui::ThemeMode::Dark);
 
-    bool useWebEngine = false;
+    [[maybe_unused]] bool useWebEngine = false;
     for (int i = 1; i < argc_; ++i) {
         std::string_view a = argv_[i];
         if (a == "--web-ui" || a == "--webengine" || a == "--web") {
@@ -140,7 +156,7 @@ int Application::run() {
     }
 
 #if defined(HAVE_QT6_WEBENGINE)
-    if (useWebEngine) {
+    if (useWebEngine && !enableVecp) {
         LOG_INFO("Launching Catchim Desktop with Qt WebEngine Host...");
         window::WebMainWindow webWindow;
         webWindow.resize(config_.windowWidth, config_.windowHeight);
@@ -155,6 +171,17 @@ int Application::run() {
 
     ui::MainWindow mainWindow(*editorEngine_, *mediaLibrary_, *renderEngine_);
     mainWindow.resize(config_.windowWidth, config_.windowHeight);
+#if !defined(__EMSCRIPTEN__)
+    std::optional<vecp::LocalServer> vecpServer;
+    if (enableVecp) {
+        auto& server = vecpServer.emplace(*editorEngine_);
+        if (!server.start()) {
+            std::cerr << "VECP socket: " << server.errorString().toStdString() << '\n';
+            return 1;
+        }
+        std::cout << "VECP_SOCKET=" << server.address().toStdString() << std::endl;
+    }
+#endif
 #if defined(__EMSCRIPTEN__)
     // Qt WebAssembly implements decorated fullscreen top-level windows as a
     // floating DOM window inside the page. The editor is the page surface, so

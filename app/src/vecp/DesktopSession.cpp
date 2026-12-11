@@ -1,0 +1,151 @@
+#include "DesktopSession.h"
+
+#include "editor/EditorEngine.h"
+#include <initializer_list>
+#include <limits>
+#include <nlohmann/json.hpp>
+
+namespace catchim::vecp {
+namespace {
+
+using nlohmann::json;
+using core::TimelineTime;
+constexpr auto version = "0.1";
+constexpr std::uint64_t maxFrames = 1'000'000'000;
+
+bool fields(const json& object, std::initializer_list<const char*> names) {
+    if (!object.is_object() || object.size() != names.size()) return false;
+    for (const auto* name : names) {
+        if (!object.contains(name)) return false;
+    }
+    return true;
+}
+
+bool validId(std::string_view id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (auto ch : id) {
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+            !(ch >= '0' && ch <= '9') && ch != '_' && ch != '-') return false;
+    }
+    return true;
+}
+
+bool validRate(core::FrameRate rate) {
+    return rate.denominator > 0 && rate.numerator >= rate.denominator &&
+           rate.numerator <= 1'000'000 && rate.numerator <= 240LL * rate.denominator;
+}
+
+// Round the absolute offset from the clip start once. Splitting the quotient
+// and remainder keeps valid VECP values within int64 on all desktop compilers.
+std::int64_t offsetTicks(std::uint64_t frames, core::FrameRate rate) {
+    const auto count = static_cast<std::int64_t>(frames);
+    const auto scale = core::TICKS_PER_SECOND * rate.denominator;
+    return (count / rate.numerator) * scale +
+           ((count % rate.numerator) * scale + rate.numerator / 2) / rate.numerator;
+}
+
+json inspect(const editor::EditorEngine& engine, const editor::Timeline& timeline) {
+    const auto& project = engine.project();
+    const auto rate = project.settings().fps;
+    auto tracks = json::array();
+    for (const auto* track : timeline.allTracks()) {
+        auto clips = json::array();
+        for (const auto& clip : track->clips()) {
+            clips.push_back({{"id", clip.id().str()}, {"type", editor::clipTypeToString(clip.type())},
+                             {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
+                             {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()}});
+        }
+        tracks.push_back({{"id", track->id().str()}, {"clips", std::move(clips)}});
+    }
+    return {{"project", project.metadata().id.str()}, {"scene", project.currentSceneId().str()},
+            {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
+            {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)}};
+}
+
+} // namespace
+
+json DesktopSession::dispatch(std::string_view line, bool canEdit) {
+    const auto reply = [&](const char* key, json body) {
+        return json{{"protocol", "VECP"}, {"version", version},
+                    {"revision", engine_.editRevision()}, {key, std::move(body)}};
+    };
+    const auto error = [&](const char* code, const char* message) {
+        return reply("error", {{"code", code}, {"message", message}});
+    };
+    const auto actionError = [&](const char* code, const char* message) {
+        return reply("error", {{"code", code}, {"message", message}, {"action_index", 0}});
+    };
+
+    if (line.size() >= maxRequestBytes) return error("invalid_request", "Input line exceeds the size limit");
+    const auto envelope = json::parse(line, nullptr, false);
+    if (!fields(envelope, {"protocol", "version", "request"}) ||
+        !envelope["protocol"].is_string() || !envelope["version"].is_string()) {
+        return error("invalid_request", "Expected a VECP envelope");
+    }
+    if (envelope["protocol"] != "VECP" || envelope["version"] != version) {
+        return error("unsupported_version", "Use protocol VECP and version 0.1");
+    }
+    const auto& request = envelope["request"];
+    if (!request.is_object() || !request.contains("type") || !request["type"].is_string()) {
+        return error("invalid_request", "Expected a request type");
+    }
+    const auto& type = request["type"];
+    if (type == "capabilities" && fields(request, {"type"})) {
+        return reply("result", {{"backend", "catchim.desktop"},
+                                {"requests", {"capabilities", "timeline.inspect", "actions.apply"}},
+                                {"actions", {"timeline.split"}}, {"max_batch", 1},
+                                {"max_line_bytes", maxRequestBytes}});
+    }
+    const auto* timeline = engine_.activeTimeline();
+    if (!timeline) return error("no_project", "Open a project first");
+    if (type == "timeline.inspect" && fields(request, {"type"})) {
+        return reply("result", inspect(engine_, *timeline));
+    }
+    if (type != "actions.apply" || !fields(request, {"type", "expected_revision", "actions"}) ||
+        !request["expected_revision"].is_number_unsigned() || !request["actions"].is_array()) {
+        return error("invalid_request", "Unsupported or malformed desktop request");
+    }
+    if (request["expected_revision"].get<std::uint64_t>() != engine_.editRevision()) {
+        return error("revision_conflict", "Inspect the current desktop timeline and retry");
+    }
+    if (!canEdit) return error("editor_busy", "Finish the native gesture or dialog before editing");
+    const auto& actions = request["actions"];
+    if (actions.size() != 1) return error("invalid_action", "Desktop accepts one split per batch");
+    const auto& action = actions.front();
+    if (!fields(action, {"type", "clip", "at", "right"}) || action["type"] != "timeline.split" ||
+        !action["clip"].is_string() || !action["right"].is_string() || !action["at"].is_number_unsigned()) {
+        return actionError("invalid_action", "Expected timeline.split with clip, at and right");
+    }
+
+    const core::ClipId id(action["clip"].get<std::string>());
+    const core::ClipId right(action["right"].get<std::string>());
+    const auto at = action["at"].get<std::uint64_t>();
+    if (!validId(right.str()) || at == 0 || at > maxFrames) {
+        return actionError("invalid_action", "Use a fresh VECP right ID and a positive frame offset");
+    }
+    const auto* track = timeline->findTrackContainingClip(id);
+    if (!track) return actionError("not_found", "The clip is absent from the active scene");
+    const auto* clip = track->findClip(id);
+    if (clip->type() != editor::ClipType::Video || timeline->findClip(right)) {
+        return actionError("invalid_action", "Split requires a video clip and an unused right ID");
+    }
+    if (clip->getParam("speed", 1.0) != 1.0 || clip->getParam("reversed", false) ||
+        !clip->animationChannels().empty()) {
+        return actionError("invalid_action", "Desktop VECP split currently requires forward 1x video without keyframes");
+    }
+    const auto rate = engine_.project().settings().fps;
+    if (!validRate(rate)) return error("invalid_timebase", "Project FPS is outside the VECP range");
+    const auto offset = offsetTicks(at, rate);
+    if (offset >= clip->duration().ticks() ||
+        clip->startTime().ticks() > std::numeric_limits<std::int64_t>::max() - clip->duration().ticks() ||
+        clip->trimStart().ticks() > std::numeric_limits<std::int64_t>::max() - offset) {
+        return actionError("invalid_action", "Split offset must be strictly inside the clip");
+    }
+
+    if (!engine_.splitClip(id, clip->startTime() + TimelineTime::fromTicks(offset), right)) {
+        return actionError("invalid_action", "The desktop editor rejected the split");
+    }
+    return reply("result", {{"left", id.str()}, {"right", right.str()}});
+}
+
+} // namespace catchim::vecp

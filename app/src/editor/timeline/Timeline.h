@@ -69,7 +69,8 @@ public:
 
     std::pair<std::optional<core::ClipId>, std::optional<core::ClipId>> splitClip(
         const core::ClipId& clipId,
-        core::TimelineTime splitTime
+        core::TimelineTime splitTime,
+        std::optional<core::ClipId> requestedRightId = std::nullopt
     );
 
     // Bookmarks
