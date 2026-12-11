@@ -3,6 +3,7 @@
 #include "audio/AudioPlaybackEngine.h"
 
 #include "editor/EditorEngine.h"
+#include "editor/timeline/ElementUtils.h"
 #include "editor/history/commands/AdvancedTimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
 #include "editor/history/commands/ElementCommands.h"
@@ -38,6 +39,19 @@ constexpr std::array gradeControls{
     GradeControl{"saturation", -1., 2.},
     GradeControl{"temperature", -1., 1.}
 };
+
+constexpr auto crossDissolve = "Cross Dissolve";
+constexpr auto maxDissolveTicks = 10 * core::TICKS_PER_SECOND;
+
+std::optional<std::int64_t> dissolveDuration(const editor::Clip& clip) {
+    const auto type = clip.getParam<std::string>("transition.type", "");
+    const auto seconds = clip.getParam("transition.duration", 0.0);
+    if (type.empty() || seconds == 0.0) return 0;
+    if (type != crossDissolve || !std::isfinite(seconds) || seconds < 0.0 || seconds > 10.0) {
+        return std::nullopt;
+    }
+    return TimelineTime::fromSeconds(seconds).ticks();
+}
 
 bool validGradeValue(const json& value, const GradeControl& control) {
     if (!value.is_number()) return false;
@@ -96,6 +110,9 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
                           {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
                           {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()},
                           {"plain_video", isPlainVideo(clip)}};
+            if (const auto duration = dissolveDuration(clip); video && duration) {
+                observed["dissolve_ticks"] = *duration;
+            }
             if (const auto grade = clipGrade(clip, *track, asset.get()); grade && !path.empty()) {
                 observed["color_grade"] = *grade;
             }
@@ -289,6 +306,44 @@ json editResult(const editor::Timeline& timeline, const json& action,
 
 } // namespace
 
+std::optional<DissolveRange> dissolveRange(const editor::Timeline& timeline, const editor::Clip& outgoing,
+                                          const editor::Clip& incoming) {
+    const auto eligible = [](const editor::Clip& clip) {
+        const auto start = clip.startTime().ticks();
+        const auto duration = clip.duration().ticks();
+        return isPlainVideo(clip) && !clip.isHidden() && start >= 0 && clip.trimStart().ticks() >= 0 &&
+               duration > 0 && duration <= std::numeric_limits<std::int64_t>::max() - start;
+    };
+    if (!eligible(outgoing) || !eligible(incoming) || outgoing.startTime() >= incoming.startTime() ||
+        outgoing.endTime() <= incoming.startTime() || outgoing.endTime() > incoming.endTime()) {
+        return std::nullopt;
+    }
+    const auto oldDuration = dissolveDuration(incoming);
+    if (!oldDuration) return std::nullopt;
+    int outgoingLayer = -1, incomingLayer = -1;
+    const auto checkTrack = [&](const editor::Track& track, int layer) {
+        if (track.isHidden()) return true;
+        for (const auto& clip : track.clips()) {
+            if (&clip == &outgoing || &clip == &incoming) {
+                if (track.isLocked()) return false;
+                (&clip == &outgoing ? outgoingLayer : incomingLayer) = layer;
+            } else if (!clip.isHidden() && editor::ElementUtils::isVisualElement(clip) &&
+                       clip.startTime() < outgoing.endTime() && clip.endTime() > incoming.startTime()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!checkTrack(timeline.mainTrack(), 0)) return std::nullopt;
+    int layer = 0;
+    for (const auto& track : timeline.overlayTracks()) {
+        if (!checkTrack(track, ++layer)) return std::nullopt;
+    }
+    if (outgoingLayer < 0 || incomingLayer <= outgoingLayer) return std::nullopt;
+    const auto overlap = (outgoing.endTime() - incoming.startTime()).ticks();
+    return DissolveRange{*oldDuration, std::min<std::int64_t>(overlap, maxDissolveTicks)};
+}
+
 std::string absoluteMediaPath(const std::filesystem::path& source) {
     if (source.empty()) return {};
     std::error_code ec;
@@ -398,11 +453,11 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     const auto& type = request["type"];
     if (type == "capabilities" && fields(request, {"type"})) {
-        auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply", "project.save"});
+        auto requests = json::array({"capabilities", "timeline.inspect", "transition.inspect", "actions.apply", "project.save"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
                                 {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps",
-                                             "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade"}},
+                                             "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade", "transition.set"}},
                                 {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
@@ -410,6 +465,21 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     if (!timeline) return error("no_project", "Open a project first");
     if (type == "timeline.inspect" && fields(request, {"type"})) {
         return reply("result", inspect(engine_, *timeline, library_));
+    }
+    const auto transitionRange = [&](const json& edit) -> std::optional<DissolveRange> {
+        if (!edit["before"].is_string() || !edit["clip"].is_string()) return std::nullopt;
+        const auto* outgoing = timeline->findClip(core::ClipId(edit["before"].get<std::string>()));
+        const auto* incoming = timeline->findClip(core::ClipId(edit["clip"].get<std::string>()));
+        if (!outgoing || !incoming) return std::nullopt;
+        return dissolveRange(*timeline, *outgoing, *incoming);
+    };
+    if (type == "transition.inspect") {
+        if (!fields(request, {"type", "before", "clip"})) {
+            return error("invalid_request", "Expected transition.inspect with outgoing and incoming clips");
+        }
+        const auto range = transitionRange(request);
+        if (!range) return error("invalid_action", "Transition needs two visible overlapping video clips in layer order");
+        return reply("result", {{"duration_ticks", range->duration}, {"max_duration_ticks", range->maximum}});
     }
     if (type == "project.save") {
         if (!fields(request, {"type", "expected_revision", "path"}) ||
@@ -509,6 +579,40 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
             }
         }
         return reply("result", {{"clips", order}, {"duration_ticks", cursor.ticks()}});
+    }
+
+    if (first.is_object() && first.contains("type") && first["type"] == "transition.set") {
+        std::unordered_set<std::string> targets;
+        std::vector<editor::ElementPatch> updates;
+        auto results = json::array();
+        for (std::size_t index = 0; index < actions.size(); ++index) {
+            const auto& action = actions[index];
+            if (!fields(action, {"type", "before", "clip", "duration_ticks"}) ||
+                action["type"] != "transition.set" || !action["duration_ticks"].is_number_unsigned()) {
+                return actionError(index, "invalid_action", "Use only transition.set with clip-local duration ticks");
+            }
+            const auto range = transitionRange(action);
+            const auto ticks = action["duration_ticks"].get<std::uint64_t>();
+            if (!range || ticks > static_cast<std::uint64_t>(range->maximum)) {
+                return actionError(index, "invalid_action", "Transition must fit an unobstructed overlap in layer order");
+            }
+            const auto& incoming = action["clip"].get_ref<const std::string&>();
+            if (!targets.insert(incoming).second) {
+                return actionError(index, "invalid_action", "Choose each incoming clip only once");
+            }
+            if (ticks != static_cast<std::uint64_t>(range->duration)) {
+                const core::ClipId id(incoming);
+                const auto* track = timeline->findTrackContainingClip(id);
+                updates.emplace_back(track->id(), id, json{{"transition.type", ticks ? crossDissolve : ""},
+                    {"transition.duration", TimelineTime::fromTicks(static_cast<std::int64_t>(ticks)).toSeconds()}});
+            }
+            results.push_back({{"clip", incoming}, {"before", action["before"]}, {"duration_ticks", ticks}});
+        }
+        if (!updates.empty() && !engine_.history().execute(
+                std::make_unique<editor::UpdateElementsCommand>(*timeline, std::move(updates)))) {
+            return error("invalid_action", "The desktop editor rejected the transitions");
+        }
+        return reply("result", {{"transitions", std::move(results)}});
     }
 
     std::unordered_set<std::string> targets, created;

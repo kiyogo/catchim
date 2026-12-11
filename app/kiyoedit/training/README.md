@@ -114,6 +114,19 @@ python grade_policy.py apply --checkpoint /new/path/grade.pt --socket /tmp/catch
 
 The model fits the approved controls from sampled color measurements and keeps its corrections editable in the native effect. Use separate original footage across partitions. For aligned before-and-after pairs, add `--paired-pixels` to compare sampled color error. The pixel comparison requires the same content and timing in each pair.
 
+## Learn cross dissolves from native transitions
+
+Start Catchim with `--vecp-record /new/path/transitions.jsonl`. Prepare a pair of overlapping video clips with the incoming clip above the outgoing clip and no other visual clip in the overlap. Use the native Cross Dissolve control or leave the hard cut, then select both clips and press Ctrl+Shift+T to approve the current edit. VECP model actions do not create an approval.
+
+```sh
+~/.venvs/kiyoedit/bin/python transition_policy.py train --device vulkan \
+  --train /path/to/train.jsonl --validation /path/to/validation.jsonl --output /new/path/transition.pt
+~/.venvs/kiyoedit/bin/python transition_policy.py evaluate \
+  --checkpoint /path/to/transition.pt --test /path/to/test.jsonl
+```
+
+The model learns cut versus dissolve from aligned video and audio during the overlap, including descriptors from frozen DINOv2. A regularized regressor estimates dissolve duration from positive examples. Use distinct source footage and projects across splits. Evaluation reports balanced accuracy, false dissolves, and timing error alongside always-cut and fixed-dissolve baselines.
+
 ## Edit a saved Catchim project
 
 Run any combination of the trained policies in a private native Catchim session on Linux with FFmpeg, FFprobe, and the training environment installed.
@@ -141,11 +154,12 @@ Run any combination of the trained policies in a private native Catchim session 
 }
 ```
 
-Paths in the brief are relative to the brief file. Use clip IDs from VECP `timeline.inspect`. The policies run in cut, order, grade, then audio order, reading the active scene after each stage. Omit stages you do not need.
+Paths in the brief are relative to the brief file. Use clip IDs from VECP `timeline.inspect`. The policies run in cut, order, grade, transition, then audio order, reading the active scene after each stage. Omit stages you do not need.
 
 - Cut uses eligible video in the scene when `clips` is omitted. Set `close_gaps` to request native gap closure. Where audio spans a visual gap, the video track can remain discontinuous and the order stage will reject it.
 - Order requires continuous forward video on the main track without overlays or bookmarks, within the sequence policy's shot limit. Enable `anchor_audio` when independent audio should keep its timing, such as narration or background music.
 - Grade samples the external reference at `source_in_ticks` (default 0) for `duration_ticks` (default one second, 120000 ticks). Set `targets` to a list of clip IDs, or omit it to grade the main track after earlier edits.
+- Transition takes a checkpoint and `pairs` such as `[["outgoing-id", "incoming-id"]]`. Prepare each overlap in Catchim. Use the order stage when the current project meets its separate continuous-main-track requirement.
 - Audio applies a learned static background gain when only `checkpoint` is supplied. Add `duck_checkpoint` to use that learned gain where the ducking model detects speech and preserve the existing gain elsewhere.
 
 Catchim saves an editable project and exports an MP4, using the project canvas unless you pass `--size WIDTH HEIGHT`. The command checks the reopened timeline and MP4 streams before it outputs a fresh directory with `edited.catchim`, `edited.mp4` and `report.json`. The report includes the model decisions and timeline observations. Failed stages discard the private edits and leave the input project untouched. The output project refers to the original media files.

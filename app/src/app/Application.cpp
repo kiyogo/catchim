@@ -201,6 +201,7 @@ int Application::run() {
     std::unique_ptr<QShortcut> orderShortcut;
     std::unique_ptr<QShortcut> mixShortcut;
     std::unique_ptr<QShortcut> gradeShortcut;
+    std::unique_ptr<QShortcut> transitionShortcut;
     if (recordingPath) {
         auto& active = recorder.emplace(*editorEngine_, *mediaLibrary_);
         if (!active.start(QString::fromLocal8Bit(recordingPath))) {
@@ -237,6 +238,14 @@ int Application::run() {
                 std::cout << "KiyoEdit: recorded the reference and approved color grade." << std::endl;
             } else {
                 std::cerr << "KiyoEdit: could not record Grade. Select a clean reference, then a graded target.\n";
+            }
+        });
+        transitionShortcut = std::make_unique<QShortcut>(QKeySequence("Ctrl+Shift+T"), &mainWindow);
+        QObject::connect(transitionShortcut.get(), &QShortcut::activated, &mainWindow, [&recorder] {
+            if (recorder->recordTransition()) {
+                std::cout << "KiyoEdit: recorded the approved transition." << std::endl;
+            } else {
+                std::cerr << "KiyoEdit: select two unobstructed overlapping video clips with the incoming clip on top.\n";
             }
         });
     }

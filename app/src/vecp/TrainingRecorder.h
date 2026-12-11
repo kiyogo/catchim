@@ -22,6 +22,7 @@ public:
     bool recordOrder();
     bool recordMix();
     bool recordGrade();
+    bool recordTransition();
     QString errorString() const { return file_.errorString(); }
 
 private:

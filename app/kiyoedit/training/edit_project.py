@@ -19,6 +19,7 @@ import duck_policy
 import grade_policy
 import mix_policy
 import sequence_policy
+import transition_policy
 from cut_policy import DesktopClient, TICKS, apply_desktop, command, export_dimensions, input_args, publish_desktop
 
 
@@ -29,13 +30,14 @@ def fields(obj, name, required, optional=()):
 
 def read_brief(path):
     brief = json.loads(path.read_text(encoding="utf-8"))
-    stages = ("cut", "order", "grade", "audio")
+    stages = ("cut", "order", "grade", "transition", "audio")
     fields(brief, "brief", ("schema",), stages)
     if brief["schema"] != "kiyoedit.edit/1" or len(brief) < 2:
         raise ValueError("Use a kiyoedit.edit/1 brief with at least one editing stage")
     optional = {"cut": ("clips", "close_gaps"), "order": ("anchor_audio",),
-                "grade": ("targets",), "audio": ("duck_checkpoint",)}
-    required = {"cut": (), "order": (), "grade": ("reference",), "audio": ("foreground", "background")}
+                "grade": ("targets",), "transition": (), "audio": ("duck_checkpoint",)}
+    required = {"cut": (), "order": (), "grade": ("reference",),
+                "transition": ("pairs",), "audio": ("foreground", "background")}
     for name in stages:
         if name not in brief:
             continue
@@ -57,6 +59,14 @@ def read_brief(path):
         for key in ("foreground", "background"):
             if key in stage and not (isinstance(stage[key], str) and stage[key]):
                 raise ValueError(f"audio.{key} must be a clip ID")
+        if name == "transition":
+            pairs = stage["pairs"]
+            if (not isinstance(pairs, list) or not pairs
+                    or not all(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+                               and all(isinstance(ident, str) and ident for ident in pair) for pair in pairs)):
+                raise ValueError("transition.pairs must contain outgoing and incoming clip IDs")
+            if len({after for _, after in pairs}) != len(pairs):
+                raise ValueError("Choose distinct incoming clips for transitions")
         if name == "grade":
             reference = stage["reference"]
             fields(reference, "grade.reference", ("path",), ("source_in_ticks", "duration_ticks"))
@@ -128,6 +138,8 @@ def apply_stage(name, stage, client):
         return sequence_policy.apply(checkpoint, client, None, None, anchor_audio=stage.get("anchor_audio", False))
     if name == "grade":
         return grade_policy.apply_grades(checkpoint, client, stage["reference"], stage.get("targets"))
+    if name == "transition":
+        return transition_policy.apply(checkpoint, client, stage["pairs"])
     foreground, background = stage["foreground"], stage["background"]
     if "duck_checkpoint" in stage:
         return duck_policy.apply(stage["duck_checkpoint"], checkpoint, client, foreground, background, None, None)
@@ -160,6 +172,10 @@ def verify_stage(name, result, timeline):
         for grade in result["grades"]:
             if clips[grade["clip"]].get("color_grade") != grade["params"]:
                 raise ValueError(f"The observed grade differs for clip {grade['clip']}")
+    elif name == "transition":
+        for move in result["transitions"]:
+            if clips[move["clip"]].get("dissolve_ticks") != move["duration_ticks"]:
+                raise ValueError(f"The observed transition differs for clip {move['clip']}")
     else:
         bed = clips[result["bed"]]
         if "gain_db" in result:
@@ -202,7 +218,7 @@ def edit_project(executable, source, brief, output_parent, size=None):
             first, timeline = observe(client)
             dimensions = export_dimensions(timeline, size)
             report["before"] = timeline
-            for name in ("cut", "order", "grade", "audio"):
+            for name in ("cut", "order", "grade", "transition", "audio"):
                 if name not in brief:
                     continue
                 try:

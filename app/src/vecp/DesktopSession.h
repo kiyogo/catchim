@@ -20,6 +20,13 @@ std::optional<nlohmann::json> clipGrade(const editor::Clip& clip, const editor::
 bool isOrderableScene(const editor::Timeline& timeline, bool anchorAudio = false);
 std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
                                    const media::MediaAsset* asset);
+struct DissolveRange {
+    std::int64_t duration;
+    std::int64_t maximum;
+};
+
+std::optional<DissolveRange> dissolveRange(const editor::Timeline& timeline, const editor::Clip& outgoing,
+                                          const editor::Clip& incoming);
 std::string absoluteMediaPath(const std::filesystem::path& source);
 
 struct DesktopExport {

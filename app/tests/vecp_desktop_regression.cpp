@@ -244,7 +244,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade", "transition.set"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
@@ -875,6 +875,79 @@ QByteArray fileContents(const QString& path) {
     return file.readAll();
 }
 
+void runTransition(const QString& red, const QString& blue, const QDir& output) {
+    editor::EditorEngine engine;
+    media::MediaLibrary library;
+    engine.project().settings().fps = {24, 1};
+    engine.project().settings().canvasSize = {96, 64};
+    auto* timeline = engine.activeTimeline();
+    const auto overlay = timeline->addTrack(editor::TrackType::Video, "Incoming").id();
+    const auto add = [&](const QString& path, const char* id, const core::TrackId& track, double start, double length) {
+        const auto source = media::MediaProbe::probe(std::filesystem::path(path.toStdU16String()));
+        require(source.ok() && source.value()->hasVideo(), "could not import the transition fixture");
+        library.addAsset(source.value());
+        editor::Clip clip(core::ClipId(id), editor::ClipType::Video, id,
+                          TimelineTime::fromSeconds(start), TimelineTime::fromSeconds(length));
+        clip.setMediaId(source.value()->id());
+        clip.setSourceDuration(source.value()->duration());
+        require(engine.addClip(track, std::move(clip)), "could not place transition fixture");
+    };
+    add(red, "out", timeline->mainTrack().id(), 0, 1.75);
+    add(blue, "in", overlay, 1.25, 1.25);
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not open the transition socket");
+    Client client(server.address());
+    vecp::TrainingRecorder recorder(engine, library);
+    const auto journal = output.filePath("transition.jsonl");
+    require(recorder.start(journal), "could not start the transition recorder");
+    engine.selectClips({core::ClipId("in"), core::ClipId("out")});
+    const auto read = [&] {
+        return client.request({{"type", "transition.inspect"}, {"before", "out"}, {"clip", "in"}});
+    };
+    require(read()["result"] == json{{"duration_ticks", 0}, {"max_duration_ticks", 60000}} &&
+            recorder.recordTransition(), "could not approve the initial hard cut");
+    const auto original = engine.saveProjectToJson();
+    const auto revision = engine.editRevision();
+    const auto crossfade = json{{"type", "transition.set"}, {"before", "out"}, {"clip", "in"},
+                                {"duration_ticks", 60000}};
+    const auto apply = [&](const json& actions, std::uint64_t rev) {
+        return client.request({{"type", "actions.apply"}, {"actions", actions}, {"expected_revision", rev}});
+    };
+    auto invalid = crossfade;
+    invalid["duration_ticks"] = 60001;
+    require(apply(json::array({crossfade, invalid}), revision)["error"]["action_index"] == 1 &&
+            apply(json::array({crossfade}), revision - 1)["error"]["code"] == "revision_conflict" &&
+            engine.saveProjectToJson() == original, "invalid transition batch changed the project");
+    timeline->findTrack(overlay)->setLocked(true);
+    require(apply(json::array({crossfade}), revision)["error"]["code"] == "invalid_action",
+            "a locked transition target was accepted");
+    timeline->findTrack(overlay)->setLocked(false);
+    const auto receipt = apply(json::array({crossfade}), revision);
+    require(receipt["result"]["transitions"][0]["duration_ticks"] == 60000 && engine.editRevision() == revision + 1 &&
+            read()["result"]["duration_ticks"] == 60000 && recorder.recordTransition(), "cross dissolve was not stored");
+    const auto rows = fileContents(journal).trimmed().split('\n');
+    const auto last = json::parse(rows.back().toStdString());
+    require(rows.size() == 2 && last["schema"] == "kiyoedit.transition/1" && last["duration_ticks"] == 60000 &&
+            last["before"]["clip"] == "out" && last["after"]["clip"] == "in" &&
+            last["after"]["start_ticks"] == 150000, "native approvals lost transition timing or recorded an AI edit");
+
+    const auto path = output.filePath("transition.catchim");
+    require(client.request({{"type", "project.save"}, {"expected_revision", engine.editRevision()},
+                            {"path", path.toStdString()}}).contains("result"), "could not save the transition");
+    const auto mp4 = output.filePath("transition.mp4");
+    verifyReopenedProject(engine, library, path, mp4, 60);
+    const auto frames = mediaCommand("ffmpeg", {"-v", "error", "-xerror", "-i", mp4, "-an", "-c:v", "rawvideo",
+                                               "-threads:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"});
+    const auto pixel = [&](int frame, int channel) {
+        return static_cast<unsigned char>(frames[3 * (frame * 96 * 64 + 32 * 96 + 48) + channel]);
+    };
+    require(frames.size() == 60 * 96 * 64 * 3 && pixel(29, 0) > 220 && pixel(42, 2) > 220 &&
+            pixel(36, 0) > 95 && pixel(36, 0) < 165 && pixel(36, 2) > 95 && pixel(36, 2) < 165,
+            "exported cross dissolve did not blend both shots");
+    require(engine.undo() && engine.saveProjectToJson() == original && read()["result"]["duration_ticks"] == 0,
+            "undo did not restore the hard cut");
+}
+
 void runExport() {
     QTemporaryDir temp;
     require(temp.isValid(), "unable to create the export fixture folder");
@@ -894,6 +967,7 @@ void runExport() {
     };
     makeVideo(red, "red", 440);
     makeVideo(blue, "blue", 660);
+    runTransition(red, blue, dir);
     mediaCommand("ffmpeg", {"-v", "error", "-nostdin", "-f", "lavfi", "-i",
         "sine=frequency=880:sample_rate=48000:duration=2.5", music});
 

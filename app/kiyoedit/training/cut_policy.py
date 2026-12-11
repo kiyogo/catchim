@@ -34,11 +34,12 @@ ORDER_SCHEMA = "kiyoedit.order/1"
 MIX_SCHEMA = "kiyoedit.mix/1"
 DUCK_SCHEMA = "kiyoedit.duck/1"
 GRADE_SCHEMA = "kiyoedit.grade/1"
+TRANSITION_SCHEMA = "kiyoedit.transition/1"
 JOINT_TASKS = ("auto", "assemble")
 TASKS = (*EDIT_TASKS, *JOINT_TASKS)
 SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim",
                   "kiyoedit.keep/1": "keep", "kiyoedit.drop/1": "drop"}
-APPROVAL_SCHEMAS = frozenset((ORDER_SCHEMA, MIX_SCHEMA, DUCK_SCHEMA, GRADE_SCHEMA))
+APPROVAL_SCHEMAS = frozenset((ORDER_SCHEMA, MIX_SCHEMA, DUCK_SCHEMA, GRADE_SCHEMA, TRANSITION_SCHEMA))
 RECORDING_SCHEMAS = frozenset(SCHEMA_ACTIONS) | APPROVAL_SCHEMAS
 
 

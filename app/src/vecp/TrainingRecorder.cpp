@@ -167,6 +167,34 @@ bool TrainingRecorder::recordGrade() {
                   {"scene", scene->id().str()}, {"reference", std::move(reference)}, {"target", std::move(target)}});
 }
 
+bool TrainingRecorder::recordTransition() {
+    const auto& selected = engine_.selectedClips();
+    const auto& project = engine_.project();
+    const auto* scene = project.activeScene();
+    if (!file_.isOpen() || !scene || selected.size() != 2) return false;
+    const auto& timeline = scene->timeline();
+    const auto* outgoing = timeline.findClip(selected[0]);
+    const auto* incoming = timeline.findClip(selected[1]);
+    if (!outgoing || !incoming) return false;
+    if (outgoing->startTime() > incoming->startTime()) std::swap(outgoing, incoming);
+    const auto range = dissolveRange(timeline, *outgoing, *incoming);
+    if (!range || range->duration > range->maximum) return false;
+    const auto sample = [&](const editor::Clip& clip) -> nlohmann::json {
+        const auto metadata = sampleMetadata(project, *scene, &clip, library_);
+        if (metadata.is_null()) return nullptr;
+        return {{"clip", clip.id().str()}, {"path", metadata["path"]}, {"start_ticks", clip.startTime().ticks()},
+                {"source_in_ticks", clip.trimStart().ticks()}, {"duration_ticks", clip.duration().ticks()}};
+    };
+    auto before = sample(*outgoing), after = sample(*incoming);
+    if (before.is_null() || after.is_null()) return false;
+    const auto rate = project.settings().fps;
+    return write({{"schema", "kiyoedit.transition/1"}, {"operation", "transition"},
+                  {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
+                  {"scene", scene->id().str()}, {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
+                  {"before", std::move(before)}, {"after", std::move(after)}, {"duration_ticks", range->duration},
+                  {"max_duration_ticks", range->maximum}});
+}
+
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {
     using Operation = editor::CommandHistory::Operation;
     const auto* split = dynamic_cast<const editor::SplitClipCommand*>(&command);
