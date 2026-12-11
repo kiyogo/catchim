@@ -701,7 +701,7 @@ target_link_libraries(catchim_storage PUBLIC catchim_editor)
 
 if(NOT EMSCRIPTEN)
     add_library(catchim_vecp STATIC src/vecp/DesktopSession.cpp)
-    target_link_libraries(catchim_vecp PUBLIC catchim_editor nlohmann_json::nlohmann_json PRIVATE catchim_media)
+    target_link_libraries(catchim_vecp PUBLIC catchim_editor nlohmann_json::nlohmann_json PRIVATE catchim_media catchim_audio)
     if(HAVE_QT6)
         target_sources(catchim_vecp PRIVATE src/vecp/LocalServer.cpp src/vecp/TrainingRecorder.cpp)
         target_link_libraries(catchim_vecp PUBLIC Qt6::Core Qt6::Gui Qt6::Network PRIVATE catchim_storage)

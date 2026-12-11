@@ -77,7 +77,7 @@ int Application::run() {
                       << "Options:\n"
                       << "  --help, -h                         Show this help message\n"
                       << "  --vecp                             Enable a local VECP socket in the native Qt editor\n"
-                      << "  --vecp-record <file.jsonl>         Record native edits, Ctrl+Shift+K for Keep, Ctrl+Shift+O for Order\n"
+                      << "  --vecp-record <file.jsonl>         Record native edits, Keep (Ctrl+Shift+K), Order (Ctrl+Shift+O), Mix (Ctrl+Shift+L)\n"
                       << "  --open-project <file>             Open a saved project in the native Qt editor\n"
                       << "  --version, -v                      Display engine & project schema version\n"
                       << "  --diagnose <project.json>          Run diagnostics on project file\n"
@@ -199,6 +199,7 @@ int Application::run() {
     std::optional<vecp::TrainingRecorder> recorder;
     std::unique_ptr<QShortcut> keepShortcut;
     std::unique_ptr<QShortcut> orderShortcut;
+    std::unique_ptr<QShortcut> mixShortcut;
     if (recordingPath) {
         auto& active = recorder.emplace(*editorEngine_, *mediaLibrary_);
         if (!active.start(QString::fromLocal8Bit(recordingPath))) {
@@ -219,6 +220,14 @@ int Application::run() {
                 std::cout << "KiyoEdit: recorded the scene order." << std::endl;
             } else {
                 std::cerr << "KiyoEdit: could not record Order. Use a continuous unlocked video-only scene without bookmarks.\n";
+            }
+        });
+        mixShortcut = std::make_unique<QShortcut>(QKeySequence("Ctrl+Shift+L"), &mainWindow);
+        QObject::connect(mixShortcut.get(), &QShortcut::activated, &mainWindow, [&recorder] {
+            if (recorder->recordMix()) {
+                std::cout << "KiyoEdit: recorded the foreground and background gain." << std::endl;
+            } else {
+                std::cerr << "KiyoEdit: could not record Mix. Select overlapping foreground and background clips in that order.\n";
             }
         });
     }

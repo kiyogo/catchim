@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 import vision
 from cut_policy import (
-    ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, Segment, decode, desktop_output_paths,
+    MIX_SCHEMA, ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, Segment, decode, desktop_output_paths,
     export_dimensions, fps_ratio, frames_at, integer, nearest, partition_identity,
     publish_desktop, require_disjoint, save_checkpoint,
 )
@@ -45,7 +45,7 @@ def read_orders(paths):
             for number, line in enumerate(stream, 1):
                 try:
                     event = json.loads(line)
-                    if event["schema"] in SCHEMA_ACTIONS:
+                    if event["schema"] in SCHEMA_ACTIONS or event["schema"] == MIX_SCHEMA:
                         continue
                     if event["schema"] != ORDER_SCHEMA or event["operation"] != "order":
                         raise ValueError("Unsupported order label")

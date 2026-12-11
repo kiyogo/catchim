@@ -85,6 +85,39 @@ bool TrainingRecorder::recordOrder() {
                   {"clips", std::move(clips)}});
 }
 
+bool TrainingRecorder::recordMix() {
+    const auto& selection = engine_.selectedClips();
+    if (!file_.isOpen() || selection.size() != 2) return false;
+    const auto& project = engine_.project();
+    const auto* scene = project.activeScene();
+    if (!scene) return false;
+    const auto& timeline = scene->timeline();
+    const auto annotation = [&](const core::ClipId& id, bool requireUnlocked) -> nlohmann::json {
+        const auto* clip = timeline.findClip(id);
+        const auto* track = timeline.findTrackContainingClip(id);
+        if (!clip || !track || (requireUnlocked && track->isLocked())) return nullptr;
+        const auto asset = library_.findAsset(clip->mediaId());
+        const auto gain = staticGainDb(*clip, *track, asset.get());
+        if (!gain) return nullptr;
+        const auto path = mediaPath(*asset);
+        if (path.empty()) return nullptr;
+        return {{"clip", id.str()}, {"path", path}, {"start_ticks", clip->startTime().ticks()},
+                {"duration_ticks", clip->duration().ticks()}, {"source_in_ticks", clip->trimStart().ticks()},
+                {"gain_db", *gain}};
+    };
+    auto reference = annotation(selection[0], false);
+    auto bed = annotation(selection[1], true);
+    if (reference.is_null() || bed.is_null()) return false;
+    const auto* first = timeline.findClip(selection[0]);
+    const auto* second = timeline.findClip(selection[1]);
+    const auto overlap = std::min(first->endTime(), second->endTime()) -
+                         std::max(first->startTime(), second->startTime());
+    if (overlap.ticks() < core::TICKS_PER_SECOND) return false;
+    return write({{"schema", "kiyoedit.mix/1"}, {"operation", "mix"},
+                  {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
+                  {"scene", scene->id().str()}, {"reference", std::move(reference)}, {"bed", std::move(bed)}});
+}
+
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {
     using Operation = editor::CommandHistory::Operation;
     const auto* split = dynamic_cast<const editor::SplitClipCommand*>(&command);

@@ -20,6 +20,7 @@ public:
     bool start(const QString& path);
     bool recordKeep();
     bool recordOrder();
+    bool recordMix();
     QString errorString() const { return file_.errorString(); }
 
 private:

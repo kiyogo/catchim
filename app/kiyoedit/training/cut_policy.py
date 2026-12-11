@@ -31,6 +31,7 @@ CHECKPOINT = "kiyoedit.cut-policy/1"
 JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
 FEATURE_CHECKPOINT = "kiyoedit.feature-policy/1"
 ORDER_SCHEMA = "kiyoedit.order/1"
+MIX_SCHEMA = "kiyoedit.mix/1"
 JOINT_TASKS = ("auto", "assemble")
 TASKS = (*EDIT_TASKS, *JOINT_TASKS)
 SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim",
@@ -141,7 +142,7 @@ def read_labels(paths, task="split"):
                 try:
                     event = json.loads(line)
                     schema = event["schema"]
-                    if schema == ORDER_SCHEMA:
+                    if schema in (ORDER_SCHEMA, MIX_SCHEMA):
                         continue
                     if schema not in SCHEMA_ACTIONS:
                         raise ValueError("Unsupported recorder schema")
@@ -235,11 +236,11 @@ def command(args):
     return result.stdout
 
 
-def input_args(path):
+def input_args(path, formats=FORMATS):
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError(f"Media must be a regular file: {path}")
-    return ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", f"file:{path}"]
+    return ["-protocol_whitelist", "file", "-format_whitelist", formats, "-i", f"file:{path}"]
 
 
 def frame_limit(fps):

@@ -1,10 +1,14 @@
 #include "DesktopSession.h"
 
+#include "audio/AudioPlaybackEngine.h"
+
 #include "editor/EditorEngine.h"
 #include "editor/history/commands/AdvancedTimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
+#include "editor/history/commands/ElementCommands.h"
 #include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
+#include <cmath>
 #include <initializer_list>
 #include <unordered_map>
 #include <limits>
@@ -60,15 +64,21 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
     for (const auto* track : timeline.allTracks()) {
         auto clips = json::array();
         for (const auto& clip : track->clips()) {
-            if (clip.type() == editor::ClipType::Video && !videoSources.contains(clip.mediaId().str())) {
-                const auto asset = library.findAsset(clip.mediaId());
-                const auto path = asset ? mediaPath(*asset) : std::string{};
+            const bool video = clip.type() == editor::ClipType::Video;
+            const auto asset = video || clip.type() == editor::ClipType::Audio
+                ? library.findAsset(clip.mediaId()) : nullptr;
+            const auto path = asset ? mediaPath(*asset) : std::string{};
+            if (video && !videoSources.contains(clip.mediaId().str())) {
                 videoSources[clip.mediaId().str()] = path.empty() ? json(nullptr) : json(path);
             }
-            clips.push_back({{"id", clip.id().str()}, {"type", editor::clipTypeToString(clip.type())},
-                             {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
-                             {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()},
-                             {"plain_video", isPlainVideo(clip)}});
+            json observed{{"id", clip.id().str()}, {"type", editor::clipTypeToString(clip.type())},
+                          {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
+                          {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()},
+                          {"plain_video", isPlainVideo(clip)}};
+            if (const auto gain = staticGainDb(clip, *track, asset.get()); gain && !path.empty()) {
+                observed["static_audio"] = {{"path", path}, {"gain_db", *gain}};
+            }
+            clips.push_back(std::move(observed));
         }
         tracks.push_back({{"id", track->id().str()}, {"locked", track->isLocked()}, {"clips", std::move(clips)}});
     }
@@ -90,8 +100,9 @@ struct EditError {
 
 using PreparedEdit = std::variant<std::unique_ptr<editor::EditorCommand>, EditError>;
 
-PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::FrameRate rate,
-                         std::unordered_set<std::string>& targets, std::unordered_set<std::string>& created) {
+PreparedEdit prepareEdit(editor::Timeline& timeline, const media::MediaLibrary& library, const json& action,
+                         core::FrameRate rate, std::unordered_set<std::string>& targets,
+                         std::unordered_set<std::string>& created) {
     if (!action.is_object() || !action.contains("type") || !action.contains("clip") ||
         !action["clip"].is_string()) {
         return EditError{"invalid_action", "Expected a timeline edit with a clip ID"};
@@ -102,6 +113,23 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::F
     if (!clip) return EditError{"not_found", "The clip is absent from the active scene"};
     if (!targets.insert(id.str()).second) {
         return EditError{"invalid_action", "A desktop batch may target each original clip only once"};
+    }
+    if (action["type"] == "audio.set_gain") {
+        if (!fields(action, {"type", "clip", "gain_db"}) || !action["gain_db"].is_number()) {
+            return EditError{"invalid_action", "Expected audio.set_gain with a clip ID and gain in dB"};
+        }
+        const auto gain = action["gain_db"].get<double>();
+        if (!std::isfinite(gain) || gain != audio::AudioPlaybackEngine::clampDb(gain)) {
+            return EditError{"invalid_action", "Clip gain must be in [-60, 12] dB"};
+        }
+        const auto* track = timeline.findTrackContainingClip(id);
+        const auto asset = library.findAsset(clip->mediaId());
+        if (!track || track->isLocked() || !staticGainDb(*clip, *track, asset.get())) {
+            return EditError{"invalid_action", "Gain requires an audible, unprocessed clip on an unlocked track"};
+        }
+        return std::make_unique<editor::UpdateElementsCommand>(timeline, std::vector<editor::ElementPatch>{
+            {track->id(), id, {{"volume", gain}, {"audio.volumeUnit", "db"}}}
+        });
     }
     if (!isPlainVideo(*clip)) {
         return EditError{"invalid_action", "Timeline edits require forward 1x video without keyframes"};
@@ -164,6 +192,7 @@ json editResult(const editor::Timeline& timeline, const json& action,
         return {{"left", action["clip"]}, {"right", action["right"]}};
     }
     if (action["type"] == "timeline.delete") return {{"clip", action["clip"]}};
+    if (action["type"] == "audio.set_gain") return {{"clip", action["clip"]}, {"gain_db", action["gain_db"]}};
     const auto* clip = timeline.findClip(core::ClipId(action["clip"].get<std::string>()));
     return {{"clip", action["clip"]}, {"start_ticks", clip->startTime().ticks()},
             {"duration_ticks", clip->duration().ticks()}, {"source_in_ticks", clip->trimStart().ticks()}};
@@ -177,6 +206,27 @@ std::string mediaPath(const media::MediaAsset& asset) {
     if (ec) return {};
     const auto path = absolute.generic_u8string();
     return {path.begin(), path.end()};
+}
+
+std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
+                                   const media::MediaAsset* asset) {
+    const auto duration = clip.duration().ticks();
+    const auto start = clip.startTime().ticks();
+    const auto source = clip.trimStart().ticks();
+    const auto* volume = clip.findAnimationChannel("volume");
+    const auto transition = clip.getParam<std::string>("transition.type", "");
+    const bool transitionFades = clip.getParam<double>("transition.duration", 0.0) > 0.0 &&
+        (transition == "Fade In" || transition == "Fade Out" || transition == "Fade In/Out");
+    if (!asset || !asset->hasAudio() || (clip.type() != editor::ClipType::Audio && clip.type() != editor::ClipType::Video) ||
+        duration <= 0 || start < 0 || source < 0 || duration > std::numeric_limits<std::int64_t>::max() - start ||
+        duration > std::numeric_limits<std::int64_t>::max() - source ||
+        clip.getParam<double>("speed", 1.0) != 1.0 || clip.getParam<bool>("reversed", false) ||
+        (volume && !volume->empty()) || audio::findAudioProcessingPreset(clip.getParam<std::string>("audio.processingPresetId", "")) ||
+        clip.getParam<double>("audio.fadeIn", 0.0) > 0.0 || clip.getParam<double>("audio.fadeOut", 0.0) > 0.0 ||
+        transitionFades) return std::nullopt;
+    const auto gain = audio::AudioPlaybackEngine::resolveEffectiveAudioGain(clip, track.isMuted(), TimelineTime::zero());
+    if (gain <= 0.0 || !std::isfinite(gain)) return std::nullopt;
+    return audio::AudioPlaybackEngine::clampDb(audio::AudioPlaybackEngine::linearToDb(gain));
 }
 
 bool isOrderableScene(const editor::Timeline& timeline) {
@@ -232,7 +282,8 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply", "project.save"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
-                                {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder"}},
+                                {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps",
+                                             "timeline.reorder", "audio.set_gain"}},
                                 {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
@@ -352,7 +403,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
             batch->addCommand(std::move(gapEdit));
             continue;
         }
-        auto prepared = prepareEdit(*timeline, action, rate, targets, created);
+        auto prepared = prepareEdit(*timeline, library_, action, rate, targets, created);
         if (const auto* rejected = std::get_if<EditError>(&prepared)) {
             return actionError(index, rejected->code, rejected->message);
         }

@@ -201,7 +201,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
@@ -917,28 +917,78 @@ void runExport() {
 
     const auto pcm = mediaCommand("ffmpeg", {"-v", "error", "-i", output, "-vn", "-ac", "1", "-f", "f32le", "pipe:1"});
     require(pcm.size() >= 120000 * 4, "could not decode the whole mixed audio track");
-    auto amplitude = [&](int start, int pitch) {
+    auto amplitude = [](const QByteArray& samples, int start, int pitch) {
         double sine = 0, cosine = 0;
         for (int i = 0; i < 4800; ++i) {
             float sample;
-            std::memcpy(&sample, pcm.constData() + (start + i) * sizeof(float), sizeof(float));
+            std::memcpy(&sample, samples.constData() + (start + i) * sizeof(float), sizeof(float));
             const auto phase = 2 * std::numbers::pi * pitch * i / 48000;
             sine += sample * std::sin(phase);
             cosine += sample * std::cos(phase);
         }
         return std::hypot(sine, cosine) / 2400;
     };
-    require(amplitude(4800, 440) < .01 && amplitude(4800, 880) > .03,
+    require(amplitude(pcm, 4800, 440) < .01 && amplitude(pcm, 4800, 880) > .03,
             "trimmed audio gap or music timeline is wrong");
-    require(amplitude(38400, 440) > .03 && amplitude(38400, 880) > .03 &&
-            amplitude(86400, 660) > .03 && amplitude(86400, 880) > .03,
+    require(amplitude(pcm, 38400, 440) > .03 && amplitude(pcm, 38400, 880) > .03 &&
+            amplitude(pcm, 86400, 660) > .03 && amplitude(pcm, 86400, 880) > .03,
             "export must keep the snapshot's source audio and music after a later edit");
 
     timeline->findTrack(bed)->setMuted(false);
     engine.notifyTimelineChanged();
     request["expected_revision"] = engine.editRevision();
-    require(amplitude(110400, 660) > .03 && amplitude(110400, 880) > .03,
+    require(amplitude(pcm, 110400, 660) > .03 && amplitude(pcm, 110400, 880) > .03,
             "the last audio slice lost a source after seeking");
+
+    const auto gainAction = json{{"type", "audio.set_gain"}, {"clip", "bed"}, {"gain_db", -12}};
+    const auto changeGain = [&](json actions) {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", engine.editRevision()},
+                               {"actions", std::move(actions)}});
+    };
+    const auto preMix = engine.saveProjectToJson();
+    const auto preMixRevision = engine.editRevision();
+    auto invalid = gainAction;
+    invalid["gain_db"] = 13;
+    require(changeGain(json::array({invalid}))["error"]["code"] == "invalid_action",
+            "gain accepted a level beyond the native renderer range");
+    timeline->findTrack(bed)->setLocked(true);
+    require(changeGain(json::array({gainAction}))["error"]["code"] == "invalid_action",
+            "gain accepted a locked track");
+    timeline->findTrack(bed)->setLocked(false);
+    auto invalidTarget = gainAction;
+    invalidTarget["clip"] = "missing";
+    require(changeGain(json::array({gainAction, invalidTarget}))["error"]["action_index"] == 1 &&
+            engine.editRevision() == preMixRevision && engine.saveProjectToJson() == preMix,
+            "invalid gain batch altered the timeline");
+
+    const auto gain = changeGain(json::array({gainAction}));
+    require(gain["result"]["gain_db"] == -12 && gain["revision"] == preMixRevision + 1 &&
+            timeline->findClip(core::ClipId("bed"))->getParam<std::string>("audio.volumeUnit", "") == "db",
+            "gain edit did not set the native dB value");
+    const auto mixFile = dir.filePath("mix.jsonl");
+    vecp::TrainingRecorder recorder(engine, library);
+    require(recorder.start(mixFile), "could not start the mix recorder");
+    engine.selectClips({core::ClipId("red"), core::ClipId("bed")});
+    require(recorder.recordMix() && engine.editRevision() == preMixRevision + 1, "mix approval changed the timeline");
+    const auto label = json::parse(fileContents(mixFile).toStdString());
+    require(label["schema"] == "kiyoedit.mix/1" && label["reference"]["clip"] == "red" &&
+            label["reference"]["source_in_ticks"] == 60000 && label["bed"]["clip"] == "bed" &&
+            std::abs(label["bed"]["gain_db"].get<double>() + 12) < .01, "mix label lost the roles or native gain");
+
+    auto lower = request;
+    const auto lowerPath = dir.filePath("lower-bed.mp4");
+    lower["path"] = lowerPath.toStdString();
+    lower["expected_revision"] = engine.editRevision();
+    require(client.request(lower, false, 30000)["result"]["duration_frames"] == 60, "could not export the gain edit");
+    const auto quieter = mediaCommand("ffmpeg", {"-v", "error", "-i", lowerPath, "-vn", "-ac", "1",
+                                                 "-f", "f32le", "pipe:1"});
+    require(quieter.size() >= 120000 * 4, "could not decode the edited audio");
+    const auto bedRatio = amplitude(quieter, 38400, 880) / amplitude(pcm, 38400, 880);
+    const auto voiceRatio = amplitude(quieter, 38400, 440) / amplitude(pcm, 38400, 440);
+    require(bedRatio > .20 && bedRatio < .31 && voiceRatio > .90 && voiceRatio < 1.10,
+            "decoded MP4 does not reflect the requested attenuation of only the background");
+    require(engine.undo() && engine.saveProjectToJson() == preMix, "Undo did not restore the pre-mix project");
+    request["expected_revision"] = engine.editRevision();
 
     // Exercise a forward seek beyond the playback cache and a backward scrub.
     media::NativeVideoDecoder decoder;

@@ -69,6 +69,22 @@ python sequence_policy.py apply --checkpoint /new/path/order.pt --socket /tmp/ca
 
 This task uses the same Python environment, with Transformers and DINOv2 weights installed. Vulkan training also requires wgpu. Native Undo restores the full pre-inference scene order.
 
+## Learn background gain
+
+Set the foreground and background levels in the native editor and approve the balance with **Ctrl+Shift+L** while recording. Select the foreground first and Ctrl-select the background second. Use forward 1× video or audio clips with at least one second of overlap and with static audible gain, without fades or audio processing. The most recent approval for the same pair replaces earlier labels. Approve mixes from different speakers, music sources and projects in the training, validation and test sets.
+
+The policy learns the background dB level from the audio where the clips overlap. It uses measured energy, peaks and speech-band energy and leaves the foreground unchanged. Start the editor with `--vecp` and use clip IDs from `timeline.inspect`.
+
+```sh
+python mix_policy.py train --train /path/to/train.jsonl \
+  --validation /path/to/validation.jsonl --output /new/path/mix.pt
+python mix_policy.py evaluate --checkpoint /new/path/mix.pt --test /path/to/test.jsonl
+python mix_policy.py apply --checkpoint /new/path/mix.pt --socket /tmp/catchim-vecp-... \
+  --reference foreground-id --bed music-id --save-project /new/path/mix.catchim --export /new/path/mix.mp4
+```
+
+Training fits a regularized regression on the CPU. Evaluation reports gain error on held-out approved mixes and compares it with a fixed foreground/background ratio calibrated on training data. The applied gain is a clip property that can be adjusted in the native inspector or reverted with Undo.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

@@ -2,18 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <nlohmann/json.hpp>
 
-namespace catchim::editor { class Clip; class EditorEngine; class Timeline; }
+namespace catchim::editor { class Clip; class EditorEngine; class Timeline; class Track; }
 namespace catchim::media { class MediaAsset; class MediaLibrary; }
 
 namespace catchim::vecp {
 
 bool isPlainVideo(const editor::Clip& clip);
 bool isOrderableScene(const editor::Timeline& timeline);
+std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
+                                   const media::MediaAsset* asset);
 std::string mediaPath(const media::MediaAsset& asset);
 
 struct DesktopExport {
