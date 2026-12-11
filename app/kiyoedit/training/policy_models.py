@@ -122,6 +122,13 @@ class FeaturePolicy(nn.Module):
         return scores[:, 1:] - scores[:, :1]
 
 
+def fit_ridge(rows, target, penalty):
+    bias = target.mean(dim=0)
+    system = rows.T @ rows + penalty * torch.eye(rows.size(1), dtype=rows.dtype)
+    weights = torch.linalg.solve(system, rows.T @ (target - bias))
+    return weights, bias
+
+
 def choose(kinds, frames, decisions=DECISIONS):
     if not torch.isfinite(kinds).all():
         raise ValueError("Policy generated non-finite action scores")

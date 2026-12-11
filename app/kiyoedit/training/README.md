@@ -100,6 +100,20 @@ python duck_policy.py apply --checkpoint /new/path/duck.pt --mix-checkpoint /pat
 
 Evaluation reports precision, recall and F1 per 50 ms frame against the approved envelope, beside an energy threshold calibrated on validation. The app keeps the resulting keyframes editable and one Undo restores the original static gain. Existing volume automation is protected from automatic replacement.
 
+## Learn reference-guided color correction
+
+In the native editor, select a reference clip with the desired look already baked into its media. Ctrl-select the target after approving its Color grading effect in the inspector. Press **Ctrl+Shift+G** while recording to keep the pair and the approved exposure, saturation, and temperature. The recorder uses visible forward 1× video with neither masks nor keyframes. The target's only effect is Color grading, with the remaining controls neutral. The native command can insert a grade or update the existing compatible effect.
+
+```sh
+python grade_policy.py train --train /path/to/train.jsonl \
+  --validation /path/to/validation.jsonl --output /new/path/grade.pt
+python grade_policy.py evaluate --checkpoint /new/path/grade.pt --test /path/to/test.jsonl
+python grade_policy.py apply --checkpoint /new/path/grade.pt --socket /tmp/catchim-vecp-... \
+  --reference reference-id --target target-id --save-project /new/path/graded.catchim --export /new/path/graded.mp4
+```
+
+The model fits the approved controls from sampled color measurements and keeps its corrections editable in the native effect. Use separate original footage across partitions. For aligned before-and-after pairs, add `--paired-pixels` to compare sampled color error. The pixel comparison requires the same content and timing in each pair.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

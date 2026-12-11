@@ -140,6 +140,33 @@ bool TrainingRecorder::recordMix() {
     return write(entry);
 }
 
+bool TrainingRecorder::recordGrade() {
+    const auto& selected = engine_.selectedClips();
+    const auto& project = engine_.project();
+    const auto* scene = project.activeScene();
+    if (!file_.isOpen() || !scene || selected.size() != 2) return false;
+    const auto& timeline = scene->timeline();
+    const auto sample = [&](const core::ClipId& id, bool target) -> nlohmann::json {
+        const auto* clip = timeline.findClip(id);
+        const auto* track = timeline.findTrackContainingClip(id);
+        if (!clip || !track || (target && track->isLocked())) return nullptr;
+        const auto asset = library_.findAsset(clip->mediaId());
+        const auto grade = clipGrade(*clip, *track, asset.get());
+        if (!grade || target == grade->empty()) return nullptr;
+        const auto metadata = sampleMetadata(project, *scene, clip, library_);
+        if (metadata.is_null()) return nullptr;
+        return {{"clip", id.str()}, {"path", metadata["path"]}, {"source_in_ticks", clip->trimStart().ticks()},
+                {"duration_ticks", clip->duration().ticks()}, {"grade", *grade}};
+    };
+
+    auto reference = sample(selected[0], false);
+    auto target = sample(selected[1], true);
+    if (reference.is_null() || target.is_null()) return false;
+    return write({{"schema", "kiyoedit.grade/1"}, {"operation", "grade"},
+                  {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
+                  {"scene", scene->id().str()}, {"reference", std::move(reference)}, {"target", std::move(target)}});
+}
+
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {
     using Operation = editor::CommandHistory::Operation;
     const auto* split = dynamic_cast<const editor::SplitClipCommand*>(&command);

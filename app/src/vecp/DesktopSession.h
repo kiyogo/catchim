@@ -14,6 +14,8 @@ namespace catchim::media { class MediaAsset; class MediaLibrary; }
 namespace catchim::vecp {
 
 bool isPlainVideo(const editor::Clip& clip);
+std::optional<nlohmann::json> clipGrade(const editor::Clip& clip, const editor::Track& track,
+                                        const media::MediaAsset* asset);
 bool isOrderableScene(const editor::Timeline& timeline);
 std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
                                    const media::MediaAsset* asset);

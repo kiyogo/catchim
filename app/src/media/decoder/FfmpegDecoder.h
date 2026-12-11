@@ -8,6 +8,17 @@
 
 namespace catchim::media {
 
+struct FfmpegMediaInfo {
+    double duration{0.0};
+    int width{0};
+    int height{0};
+    double fps{0.0};
+    bool hasVideo{false};
+    bool hasAudio{false};
+};
+
+std::optional<FfmpegMediaInfo> probeFfmpegMedia(const std::filesystem::path& path);
+
 class FfmpegVideoReader {
 public:
     static std::unique_ptr<FfmpegVideoReader> open(const std::filesystem::path& path);

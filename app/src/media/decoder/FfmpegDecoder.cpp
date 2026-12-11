@@ -23,6 +23,20 @@ bool mediaStream(const AVStream& stream, AVMediaType type) {
            !(type == AVMEDIA_TYPE_VIDEO && (stream.disposition & AV_DISPOSITION_ATTACHED_PIC));
 }
 
+bool openMediaInput(AVFormatContext*& context, const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) return false;
+    const auto utf8 = path.u8string();
+    std::string location = "file:" + std::string(utf8.begin(), utf8.end());
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    av_dict_set(&options, "format_whitelist",
+                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3,flac,ogg,aac,mpegts", 0);
+    const auto result = avformat_open_input(&context, location.c_str(), nullptr, &options);
+    av_dict_free(&options);
+    return result >= 0 && avformat_find_stream_info(context, nullptr) >= 0;
+}
+
 class Decoder {
 public:
     ~Decoder() {
@@ -32,17 +46,7 @@ public:
     }
 
     bool open(const std::filesystem::path& path, AVMediaType type) {
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(path, error)) return false;
-        const auto utf8 = path.u8string();
-        std::string location = "file:" + std::string(utf8.begin(), utf8.end());
-        AVDictionary* options = nullptr;
-        av_dict_set(&options, "protocol_whitelist", "file", 0);
-        av_dict_set(&options, "format_whitelist",
-                    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3,flac,ogg,aac,mpegts", 0);
-        const auto result = avformat_open_input(&format_, location.c_str(), nullptr, &options);
-        av_dict_free(&options);
-        if (result < 0 || avformat_find_stream_info(format_, nullptr) < 0) return false;
+        if (!openMediaInput(format_, path)) return false;
         for (unsigned i = 0; i < format_->nb_streams; ++i) {
             if (mediaStream(*format_->streams[i], type)) {
                 stream_ = format_->streams[i];
@@ -130,6 +134,31 @@ int colorMatrix(const AVFrame& frame) {
 }
 
 } // namespace
+
+std::optional<FfmpegMediaInfo> probeFfmpegMedia(const std::filesystem::path& path) {
+    AVFormatContext* format = nullptr;
+    if (!openMediaInput(format, path)) {
+        avformat_close_input(&format);
+        return std::nullopt;
+    }
+
+    FfmpegMediaInfo media;
+    if (format->duration > 0) media.duration = static_cast<double>(format->duration) / AV_TIME_BASE;
+    for (unsigned i = 0; i < format->nb_streams; ++i) {
+        auto* stream = format->streams[i];
+        if (!media.hasVideo && mediaStream(*stream, AVMEDIA_TYPE_VIDEO)) {
+            media.hasVideo = true;
+            media.width = stream->codecpar->width;
+            media.height = stream->codecpar->height;
+            const auto frameRate = av_guess_frame_rate(format, stream, nullptr);
+            if (frameRate.num > 0 && frameRate.den > 0) media.fps = av_q2d(frameRate);
+        }
+        if (mediaStream(*stream, AVMEDIA_TYPE_AUDIO)) media.hasAudio = true;
+    }
+    avformat_close_input(&format);
+    if (!media.hasVideo && !media.hasAudio) return std::nullopt;
+    return media;
+}
 
 struct FfmpegVideoReader::State {
     Decoder decoder;

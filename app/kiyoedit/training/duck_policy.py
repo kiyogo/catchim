@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from cut_policy import (
-    DUCK_SCHEMA, MIX_SCHEMA, ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, desktop_output_paths,
+    DUCK_SCHEMA, RECORDING_SCHEMAS, TICKS, DesktopClient, desktop_output_paths,
     export_dimensions, integer, partition_identity, publish_desktop, require_disjoint, save_checkpoint,
 )
 from mix_policy import (
@@ -39,7 +39,7 @@ def read_ducks(paths):
             for line_number, line in enumerate(stream, 1):
                 try:
                     row = json.loads(line)
-                    if row["schema"] in SCHEMA_ACTIONS or row["schema"] in (MIX_SCHEMA, ORDER_SCHEMA):
+                    if row["schema"] in RECORDING_SCHEMAS and row["schema"] != DUCK_SCHEMA:
                         continue
                     if row["schema"] != DUCK_SCHEMA or row["operation"] != "duck":
                         raise ValueError("Unsupported duck label")

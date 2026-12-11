@@ -220,7 +220,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
@@ -895,6 +895,22 @@ void runExport() {
     add(red, "red", editor::ClipType::Video, main, 0, 1.5);
     add(blue, "blue", editor::ClipType::Video, main, 1.5, 1);
     add(music, "bed", editor::ClipType::Audio, bed, 0, 2.5);
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    const auto silentPath = dir.filePath("silent.mkv");
+    mediaCommand("ffmpeg", {"-v", "error", "-nostdin", "-f", "lavfi", "-i",
+        "color=c=gray:s=96x64:r=24:d=1", "-an", "-c:v", "ffv1", "-threads:v", "1", silentPath});
+    auto silent = media::MediaProbe::probe(std::filesystem::path(silentPath.toStdU16String()));
+    require(silent.ok() && silent.value()->hasVideo() && !silent.value()->hasAudio() &&
+            silent.value()->duration() == TimelineTime::fromSeconds(1),
+            "video-only Matroska metadata was guessed from its extension");
+    library.addAsset(silent.value());
+    const auto overlay = timeline->addTrack(editor::TrackType::Video, "Hidden probe fixture").id();
+    editor::Clip fixture(core::ClipId("silent"), editor::ClipType::Video, "Silent video",
+                         TimelineTime::zero(), TimelineTime::fromSeconds(1));
+    fixture.setMediaId(silent.value()->id());
+    require(engine.addClip(overlay, std::move(fixture)), "could not place silent video");
+    timeline->findTrack(overlay)->setHidden(true);
+#endif
 
     vecp::LocalServer server(engine, library);
     require(server.start(), "could not start the export socket");
@@ -1057,6 +1073,48 @@ void runExport() {
             std::abs(amplitude(reopened, 86400, 880) - amplitude(ducked, 86400, 880)) < .003,
             "saved project did not retain the rendered gain envelope");
     require(engine.undo() && engine.saveProjectToJson() == preMix, "Undo did not remove the envelope");
+    request["expected_revision"] = engine.editRevision();
+
+    const auto gradeAction = json{{"type", "color.grade"}, {"clip", "red"},
+        {"params", {{"exposure", -1.0}, {"saturation", 0.0}, {"temperature", 0.0}}}};
+    auto invalidGrade = gradeAction;
+    invalidGrade["clip"] = "blue";
+    invalidGrade["params"]["temperature"] = 2.0;
+    const auto beforeGrade = engine.editRevision();
+    require(changeGain(json::array({gradeAction, invalidGrade}))["error"]["action_index"] == 1 &&
+            engine.editRevision() == beforeGrade, "invalid grade batch changed the timeline");
+    const auto graded = changeGain(json::array({gradeAction}));
+    require(graded["result"]["params"] == gradeAction["params"] && engine.editRevision() == beforeGrade + 1 &&
+            timeline->findClip(core::ClipId("red"))->effects().size() == 1, "grade did not use a native clip effect");
+
+    engine.selectClips({core::ClipId("blue"), core::ClipId("red")});
+    require(recorder.recordGrade(), "explicit approval did not record the reference grade");
+    const auto gradeJournal = fileContents(mixFile).trimmed().split('\n');
+    const auto gradeLabel = json::parse(gradeJournal.back().toStdString());
+    require(gradeLabel["schema"] == "kiyoedit.grade/1" && gradeLabel["reference"]["clip"] == "blue" &&
+            gradeLabel["target"]["grade"] == gradeAction["params"], "grade approval lost its labels");
+
+    auto gradeRequest = request;
+    const auto gradeOutput = dir.filePath("graded.mp4");
+    gradeRequest["path"] = gradeOutput.toStdString();
+    gradeRequest["expected_revision"] = engine.editRevision();
+    require(client.request(gradeRequest, false, 30000)["result"]["duration_frames"] == 60,
+            "could not export the grade");
+    const auto gradedRgb = mediaCommand("ffmpeg", {"-v", "error", "-i", gradeOutput, "-an",
+        "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"});
+    require(gradedRgb.size() == rgb.size(), "graded video lost frames");
+    const auto redIndex = 3 * (20 * 96 * 64 + 32 * 96 + 48);
+    const auto blueIndex = 3 * (45 * 96 * 64 + 32 * 96 + 48) + 2;
+    require(static_cast<unsigned char>(gradedRgb[redIndex]) > 105 &&
+            static_cast<unsigned char>(gradedRgb[redIndex]) < 145 &&
+            gradedRgb[blueIndex] == rgb[blueIndex], "decoded video did not apply only the target grade");
+
+    auto lighter = gradeAction;
+    lighter["params"]["exposure"] = -0.50;
+    require(changeGain(json::array({lighter}))["result"]["params"] == lighter["params"] &&
+            timeline->findClip(core::ClipId("red"))->effects().size() == 1 &&
+            engine.undo() && engine.undo() && engine.saveProjectToJson() == preMix,
+            "reapplying the grade stacked effects or failed to restore the clip");
     request["expected_revision"] = engine.editRevision();
 
     // Exercise a forward seek beyond the playback cache and a backward scrub.

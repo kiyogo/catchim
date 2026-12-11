@@ -11,10 +11,11 @@ import subprocess
 import torch
 
 from cut_policy import (
-    DUCK_SCHEMA, FORMATS, MIX_SCHEMA, ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, command, desktop_output_paths,
+    FORMATS, MIX_SCHEMA, RECORDING_SCHEMAS, TICKS, DesktopClient, command, desktop_output_paths,
     export_dimensions, input_args, integer, nearest, partition_identity, publish_desktop, require_disjoint,
     save_checkpoint,
 )
+from policy_models import fit_ridge as fit
 
 CHECKPOINT = "kiyoedit.mix-policy/1"
 SAMPLE_RATE = 16_000
@@ -64,7 +65,7 @@ def read_mixes(paths):
                 try:
                     item = json.loads(line)
                     schema = item["schema"]
-                    if schema in SCHEMA_ACTIONS or schema in (ORDER_SCHEMA, DUCK_SCHEMA):
+                    if schema in RECORDING_SCHEMAS and schema != MIX_SCHEMA:
                         continue
                     if schema != MIX_SCHEMA or item["operation"] != "mix":
                         raise ValueError("Unsupported mix label")
@@ -144,13 +145,6 @@ def features(reference, bed):
     relative = ref_level + reference.gain - bed_level
     return torch.tensor([relative, ref_peak + reference.gain, bed_peak - bed_level, ref_band - bed_band],
                         dtype=torch.float64)
-
-
-def fit(rows, target, penalty):
-    bias = target.mean()
-    system = rows.T @ rows + penalty * torch.eye(rows.size(1), dtype=rows.dtype)
-    weights = torch.linalg.solve(system, rows.T @ (target - bias))
-    return weights, bias
 
 
 def predict(rows, state):

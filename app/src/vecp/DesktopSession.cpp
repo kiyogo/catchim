@@ -6,9 +6,11 @@
 #include "editor/history/commands/AdvancedTimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
 #include "editor/history/commands/ElementCommands.h"
+#include "editor/history/commands/EffectCommands.h"
 #include "editor/history/commands/KeyframeCommands.h"
 #include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
+#include <array>
 #include <cmath>
 #include <initializer_list>
 #include <unordered_map>
@@ -24,6 +26,24 @@ using core::TimelineTime;
 constexpr auto version = "0.1";
 constexpr std::size_t maxBatch = 256;
 constexpr std::uint64_t maxFrames = 1'000'000'000;
+
+struct GradeControl {
+    const char* name;
+    double min;
+    double max;
+};
+
+constexpr std::array gradeControls{
+    GradeControl{"exposure", -4., 4.},
+    GradeControl{"saturation", -1., 2.},
+    GradeControl{"temperature", -1., 1.}
+};
+
+bool validGradeValue(const json& value, const GradeControl& control) {
+    if (!value.is_number()) return false;
+    const auto amount = value.get<double>();
+    return std::isfinite(amount) && amount >= control.min && amount <= control.max;
+}
 
 bool fields(const json& object, std::initializer_list<const char*> names) {
     if (!object.is_object() || object.size() != names.size()) return false;
@@ -76,6 +96,9 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
                           {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
                           {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()},
                           {"plain_video", isPlainVideo(clip)}};
+            if (const auto grade = clipGrade(clip, *track, asset.get()); grade && !path.empty()) {
+                observed["color_grade"] = *grade;
+            }
             if (const auto gain = staticGainDb(clip, *track, asset.get()); gain && !path.empty()) {
                 observed["static_audio"] = {{"path", path}, {"gain_db", *gain}};
             }
@@ -114,6 +137,28 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const media::MediaLibrary& 
     if (!clip) return EditError{"not_found", "The clip is absent from the active scene"};
     if (!targets.insert(id.str()).second) {
         return EditError{"invalid_action", "A desktop batch may target each original clip only once"};
+    }
+    if (action["type"] == "color.grade") {
+        if (!fields(action, {"type", "clip", "params"}) ||
+            !fields(action["params"], {"exposure", "saturation", "temperature"})) {
+            return EditError{"invalid_action", "Color grade requires exposure, saturation and temperature"};
+        }
+        const auto& params = action["params"];
+        for (const auto& control : gradeControls) {
+            if (!validGradeValue(params[control.name], control)) {
+                return EditError{"invalid_action", "Color grade parameters are outside the native renderer range"};
+            }
+        }
+        const auto* track = timeline.findTrackContainingClip(id);
+        const auto asset = library.findAsset(clip->mediaId());
+        if (!track || track->isLocked() || !clipGrade(*clip, *track, asset.get())) {
+            return EditError{"invalid_action", "Color grade requires compatible visible video on an unlocked track"};
+        }
+        if (clip->effects().empty()) {
+            return std::make_unique<editor::AddClipEffectCommand>(timeline, track->id(), id, "color-grading", params);
+        }
+        return std::make_unique<editor::UpdateClipEffectParamsCommand>(
+            timeline, track->id(), id, clip->effects().front().id, params);
     }
     if (action["type"] == "audio.set_gain_envelope") {
         if (!fields(action, {"type", "clip", "points"}) || !action["points"].is_array() ||
@@ -226,6 +271,7 @@ json editResult(const editor::Timeline& timeline, const json& action,
         return {{"left", action["clip"]}, {"right", action["right"]}};
     }
     if (action["type"] == "timeline.delete") return {{"clip", action["clip"]}};
+    if (action["type"] == "color.grade") return {{"clip", action["clip"]}, {"params", action["params"]}};
     if (action["type"] == "audio.set_gain_envelope") return {{"clip", action["clip"]}, {"points", action["points"].size()}};
     if (action["type"] == "audio.set_gain") return {{"clip", action["clip"]}, {"gain_db", action["gain_db"]}};
     const auto* clip = timeline.findClip(core::ClipId(action["clip"].get<std::string>()));
@@ -241,6 +287,30 @@ std::string mediaPath(const media::MediaAsset& asset) {
     if (ec) return {};
     const auto path = absolute.generic_u8string();
     return {path.begin(), path.end()};
+}
+
+std::optional<json> clipGrade(const editor::Clip& clip, const editor::Track& track,
+                              const media::MediaAsset* asset) {
+    if (!isPlainVideo(clip) || clip.isHidden() || track.isHidden() || !clip.masks().empty() ||
+        !asset || !asset->hasVideo() || clip.duration().ticks() <= 0 || clip.trimStart().ticks() < 0) return std::nullopt;
+    const auto& effects = clip.effects();
+    if (effects.empty()) return json::object();
+    if (effects.size() != 1) return std::nullopt;
+    const auto& grade = effects.front();
+    if (!grade.enabled || (grade.type != "color-grading" && grade.type != "color_grading") ||
+        !grade.params.is_object()) return std::nullopt;
+    for (const auto* neutral : {"brightness", "contrast", "tint", "hue", "gamma"}) {
+        const auto item = grade.params.find(neutral);
+        const double expected = std::string_view(neutral) == "gamma" ? 1. : 0.;
+        if (item != grade.params.end() && (!item->is_number() || item->get<double>() != expected)) return std::nullopt;
+    }
+    auto params = json::object();
+    for (const auto& control : gradeControls) {
+        const auto item = grade.params.find(control.name);
+        if (item != grade.params.end() && !validGradeValue(*item, control)) return std::nullopt;
+        params[control.name] = item == grade.params.end() ? json(0.) : *item;
+    }
+    return params;
 }
 
 std::optional<double> staticGainDb(const editor::Clip& clip, const editor::Track& track,
@@ -318,7 +388,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
                                 {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps",
-                                             "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope"}},
+                                             "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope", "color.grade"}},
                                 {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }

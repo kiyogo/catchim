@@ -1,4 +1,7 @@
 #include "MediaProbe.h"
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+#include "media/decoder/FfmpegDecoder.h"
+#endif
 #include <algorithm>
 #include <fstream>
 #include <string>
@@ -518,6 +521,22 @@ core::Result<std::shared_ptr<MediaAsset>> MediaProbe::probe(const std::filesyste
         hasAudio = false;
         probed = true;
     }
+
+#if defined(CATCHIM_HAVE_FFMPEG_DECODER)
+    if (!probed) {
+        if (const auto media = probeFfmpegMedia(path)) {
+            durationSec = media->duration;
+            if (media->width > 0 && media->height > 0) {
+                width = media->width;
+                height = media->height;
+            }
+            if (media->fps > 0.0) fps = media->fps;
+            hasVideo = media->hasVideo;
+            hasAudio = media->hasAudio;
+            probed = true;
+        }
+    }
+#endif
 
 #if defined(_WIN32)
     // 2. If native probe didn't resolve duration, use Windows Media Foundation
