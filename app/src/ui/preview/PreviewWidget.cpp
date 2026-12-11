@@ -73,7 +73,7 @@ private:
     }
 };
 
-static QSizeF webTextBounds(const editor::Clip& clip,int canvasW,int canvasH,core::TimelineTime localTime) {
+static QRectF webTextBounds(const editor::Clip& clip,int outputW,int outputH,int canvasW,int canvasH,core::TimelineTime localTime) {
     QFont font(QString::fromStdString(clip.getParam<std::string>("text.fontFamily","Arial")));
     font.setPixelSize(std::max(1,qRound(clip.getParam<double>("text.fontSize",15)*canvasH/90.0)));
     font.setBold(clip.getParam<std::string>("text.fontWeight","normal")=="bold");

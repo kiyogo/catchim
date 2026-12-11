@@ -5,6 +5,7 @@
 #include "media/decoder/NativeAudioDecoder.h"
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace catchim::audio {
@@ -21,6 +22,19 @@ double AudioPlaybackEngine::dBToLinear(double db) {
 double AudioPlaybackEngine::linearToDb(double linear) {
     if (linear <= 0.00001) return VOLUME_DB_MIN;
     return 20.0 * std::log10(linear);
+}
+
+int64_t AudioPlaybackEngine::sourceFrameIndex(double startFrame, double windowStartFrame,
+                                               double speed, size_t offset, bool reversed) noexcept {
+    const double sourceFrame = startFrame + (reversed ? -speed : speed) * static_cast<double>(offset);
+    const double absoluteFrame = reversed ? std::max(0.0, sourceFrame) : sourceFrame;
+    const double position = absoluteFrame - windowStartFrame;
+    // Protect integer sample boundaries from floating-point cancellation at
+    // long timeline positions while retaining floor for fractional speeds.
+    const double tolerance = 8 * std::numeric_limits<double>::epsilon() *
+        std::max({1.0, std::abs(absoluteFrame), std::abs(windowStartFrame)});
+    if (position < -tolerance) return -1;
+    return static_cast<int64_t>(std::floor(std::max(0.0, position) + tolerance));
 }
 
 double AudioPlaybackEngine::resolveEffectiveAudioGain(
@@ -95,7 +109,13 @@ std::shared_ptr<const AudioBuffer> AudioPlaybackEngine::getPitchPreservedBuffer(
     AudioBuffer source(2, sampleRate);
     source.samples() = *decoded;
     auto prepared = std::make_shared<AudioBuffer>(AudioRetimeEngine::renderRetimedBuffer(
-        source, clip.trimStart().toSeconds(), clip.duration().toSeconds(), rate, true, sampleRate));
+        source,
+        clip.trimStart().toSeconds(),
+        clip.duration().toSeconds(),
+        rate,
+        true,
+        sampleRate
+    ));
     const size_t preparedBytes = prepared->samples().size() * sizeof(float);
 
     std::lock_guard lock(pitchBufferMutex_);
@@ -115,6 +135,8 @@ std::shared_ptr<const AudioBuffer> AudioPlaybackEngine::getPitchPreservedBuffer(
             if (activePitchClipIds.contains(it->first)) continue;
             if (oldest == pitchBuffers_.end() || it->second.lastUsed < oldest->second.lastUsed) oldest = it;
         }
+        // The budget is soft for clips that overlap the current playback slice.
+        // Evicting one of them would make the next packet rebuild a full WSOLA buffer.
         if (oldest == pitchBuffers_.end()) break;
         pitchBufferBytes_ -= std::min(pitchBufferBytes_, oldest->second.byteSize);
         pitchBuffers_.erase(oldest);
@@ -139,7 +161,8 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
     core::TimelineTime startTime,
     core::TimelineTime duration,
     int sampleRate,
-    const media::MediaLibrary* mediaLibrary
+    const media::MediaLibrary* mediaLibrary,
+    bool incremental
 ) {
     if (sampleRate <= 0) sampleRate = 48000;
     size_t numFrames = static_cast<size_t>(std::round(duration.toSeconds() * sampleRate));
@@ -161,9 +184,10 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
         for (const auto& clip : track->clips()) {
             if ((clip.type() != editor::ClipType::Audio && clip.type() != editor::ClipType::Video) ||
                 clip.isMuted() || clip.getParam<bool>("muted", false) ||
-                clip.startTime() + clip.duration() <= startTime || clip.startTime() >= endTime) continue;
-            if (clip.type() == editor::ClipType::Video && !clip.getParam<bool>("isSourceAudioEnabled", true)) continue;
-            const double clipRate = editor::RetimeEngine::clampRate(clip.getParam<double>("speed", 1.0));
+                clip.endTime() <= startTime || clip.startTime() >= endTime) continue;
+            if (clip.type() == editor::ClipType::Video &&
+                !clip.getParam<bool>("isSourceAudioEnabled", true)) continue;
+            const double clipRate = AudioRetimeEngine::clampRate(clip.getParam<double>("speed", 1.0));
             if (clip.getParam<bool>("maintainPitch", false) &&
                 AudioRetimeEngine::shouldMaintainPitch(clipRate, true) &&
                 std::abs(clipRate - 1.0) > AudioRetimeEngine::RATE_EPSILON)
@@ -205,6 +229,18 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
                 return dBToLinear(volumeChannel->getValueAt(core::TimelineTime::fromSeconds(localSec)));
             };
 
+            const auto processingPresetId = clip.getParam<std::string>("audio.processingPresetId", "");
+            const auto* processingPreset = findAudioProcessingPreset(processingPresetId);
+            AudioProcessingState* processingState = nullptr;
+            if (processingPreset) processingState = &clipProcessingStates_[clip.id().str()];
+            const auto processSample = [processingPreset, processingState, sampleRate,
+                                        clipDuration = clip.duration().toSeconds()](
+                                           float& left, float& right, double localSec) {
+                if (!processingPreset || !processingState) return;
+                processAudioSample(*processingPreset, *processingState, left, right,
+                                   static_cast<uint32_t>(sampleRate), localSec, clipDuration);
+            };
+
             const double speed = editor::RetimeEngine::clampRate(clip.getParam<double>("speed", 1.0));
             const bool maintainPitch = clip.getParam<bool>("maintainPitch", false) &&
                 AudioRetimeEngine::shouldMaintainPitch(speed, true) &&
@@ -238,31 +274,55 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
             if (mediaLibrary && !clip.mediaId().isEmpty()) {
                 auto asset = mediaLibrary->findAsset(clip.mediaId());
                 if (asset && asset->hasAudio()) {
+                    double windowStart = 0;
+                    auto& decoder = media::NativeAudioDecoder::instance();
+                    const double localStart = (overlapStart - clipStart).toSeconds();
+                    const double localEnd = (overlapEnd - clipStart).toSeconds();
+                    const auto sourceAt = [&](double local) {
+                        return std::max(0.0, (reversed ? clip.duration().toSeconds() - local : local) * speed + clip.trimStart().toSeconds());
+                    };
+                    const double sourceStart = sourceAt(localStart), sourceEnd = sourceAt(localEnd);
                     auto pitchPcm = maintainPitch
                         ? getPitchPreservedBuffer(clip, asset->filePath(), speed, sampleRate, activePitchClipIds)
                         : std::shared_ptr<const AudioBuffer>{};
-                    auto pcmBuf = pitchPcm ? std::shared_ptr<const std::vector<float>>{}
-                        : media::NativeAudioDecoder::instance().getAudioBuffer(asset->filePath(), sampleRate, 2);
+                    auto pcmBuf = pitchPcm ? std::shared_ptr<const std::vector<float>>{} :
+                        (incremental ? decoder.getAudioWindow(asset->filePath(), std::min(sourceStart, sourceEnd),
+                            std::max(sourceStart, sourceEnd), windowStart, sampleRate, 2)
+                            : decoder.getAudioBuffer(asset->filePath(), sampleRate, 2));
+                    if (!pcmBuf && incremental) {
+                        if (!pitchPcm) {
+                            windowStart = 0;
+                            pcmBuf = decoder.getAudioBuffer(asset->filePath(), sampleRate, 2);
+                        }
+                    }
                     if ((pitchPcm && pitchPcm->frameCount() > 0) || (pcmBuf && !pcmBuf->empty())) {
                         const auto& pcm = pitchPcm ? pitchPcm->samples() : *pcmBuf;
                         const int pcmChannels = pitchPcm ? pitchPcm->channels() : 2;
-                        const size_t totalSourceFrames = pcm.size() / static_cast<size_t>(std::max(1, pcmChannels));
+                        size_t totalSourceFrames = pcm.size() / static_cast<size_t>(std::max(1, pcmChannels));
+                        const double localTicks = static_cast<double>((overlapStart - clipStart).ticks());
+                        const double sourceTicks = static_cast<double>(clip.trimStart().ticks()) +
+                            (reversed ? static_cast<double>(clip.duration().ticks()) - localTicks : localTicks) * speed;
+                        const double sourceStartFrame = sourceTicks * sampleRate / core::TICKS_PER_SECOND_F64;
+                        const double windowStartFrame = windowStart * sampleRate;
 
                         for (size_t i = 0; i < overlapFrames && (frameOffsetInSlice + i) < numFrames; ++i) {
                             size_t frameIdx = frameOffsetInSlice + i;
-                            const double localSec = (overlapStart - clipStart).toSeconds() + static_cast<double>(i) / sampleRate;
+                            double localSec = (overlapStart - clipStart).toSeconds() + static_cast<double>(i) / sampleRate;
 
+                            // Fade in / Fade out envelope
                             double fadeFactor = 1.0;
-                            if (fadeIn > 0.001 && localSec < fadeIn)
+                            if (fadeIn > 0.001 && localSec < fadeIn) {
                                 fadeFactor = std::min(fadeFactor, std::clamp(localSec / fadeIn, 0.0, 1.0));
+                            }
                             if (fadeOut > 0.001) {
-                                const double remain = clip.duration().toSeconds() - localSec;
-                                if (remain < fadeOut)
+                                double remain = clip.duration().toSeconds() - localSec;
+                                if (remain < fadeOut) {
                                     fadeFactor = std::min(fadeFactor, std::clamp(remain / fadeOut, 0.0, 1.0));
+                                }
                             }
                             fadeFactor *= transitionFadeAt(localSec);
-                            const double effectiveGain = gainAtLocalTime(localSec) * fadeFactor;
 
+                            double effectiveGain = gainAtLocalTime(localSec) * fadeFactor;
                             int64_t sourceIndex = -1;
                             if (pitchPcm) {
                                 const double retimedTime = reversed
@@ -272,16 +332,17 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
                                 if (sourceIndex >= static_cast<int64_t>(totalSourceFrames))
                                     sourceIndex = static_cast<int64_t>(totalSourceFrames) - 1;
                             } else {
-                                const double sourceSec = reversed
-                                    ? std::max(0.0, (clip.duration().toSeconds() - localSec) * speed + clip.trimStart().toSeconds())
-                                    : localSec * speed + clip.trimStart().toSeconds();
-                                sourceIndex = static_cast<int64_t>(std::floor(sourceSec * sampleRate));
+                                sourceIndex = sourceFrameIndex(sourceStartFrame, windowStartFrame, speed, i, reversed);
                             }
                             if (sourceIndex >= 0 && static_cast<size_t>(sourceIndex) < totalSourceFrames) {
-                                const size_t leftChannel = static_cast<size_t>(sourceIndex) * static_cast<size_t>(pcmChannels);
-                                const size_t rightChannel = leftChannel + static_cast<size_t>(std::min(1, pcmChannels - 1));
-                                outSamples[frameIdx * 2] += static_cast<float>(pcm[leftChannel] * effectiveGain);
-                                outSamples[frameIdx * 2 + 1] += static_cast<float>(pcm[rightChannel] * effectiveGain);
+                                const auto srcFrameIdx = static_cast<size_t>(sourceIndex);
+                                const auto leftChannel = srcFrameIdx * static_cast<size_t>(pcmChannels);
+                                const auto rightChannel = leftChannel + static_cast<size_t>(std::min(1, pcmChannels - 1));
+                                float left = pcm[leftChannel];
+                                float right = pcm[rightChannel];
+                                processSample(left, right, localSec);
+                                outSamples[frameIdx * 2 + 0] += static_cast<float>(left * effectiveGain);
+                                outSamples[frameIdx * 2 + 1] += static_cast<float>(right * effectiveGain);
                             }
                         }
                         renderedRealAudio = true;
@@ -295,12 +356,27 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
                 for (size_t i = 0; i < overlapFrames && (frameOffsetInSlice + i) < numFrames; ++i) {
                     size_t frameIdx = frameOffsetInSlice + i;
                     const double localSec = (overlapStart - clipStart).toSeconds() + static_cast<double>(i) / sampleRate;
-                    double t = (overlapStart.toSeconds() + static_cast<double>(i) / sampleRate);
-                    // Blended signal proportional to gain
-                    float sample = static_cast<float>(std::sin(2.0 * 3.1415926535 * 440.0 * t) * 0.2 * gainAtLocalTime(localSec) * transitionFadeAt(localSec));
-
-                    outSamples[frameIdx * 2 + 0] += sample;
-                    outSamples[frameIdx * 2 + 1] += sample;
+                    const bool active = localSec < 0.42 || (localSec > 0.76 && localSec < 1.22) || localSec > 1.52;
+                    const double activity = active ? 1.0 : 0.035;
+                    const double tone = activity * (
+                        0.32 * std::sin(2.0 * 3.1415926535 * 180.0 * localSec) +
+                        0.23 * std::sin(2.0 * 3.1415926535 * 720.0 * localSec) +
+                        0.16 * std::sin(2.0 * 3.1415926535 * 3200.0 * localSec) +
+                        0.07 * std::sin(2.0 * 3.1415926535 * 6800.0 * localSec));
+                    const double noise =
+                        0.018 * std::sin(2.0 * 3.1415926535 * 50.0 * localSec) +
+                        0.018 * std::sin(2.0 * 3.1415926535 * 60.0 * localSec);
+                    float left = static_cast<float>(tone + noise);
+                    float right = static_cast<float>(tone - noise);
+                    const auto sourceFrame = static_cast<int64_t>(std::llround(localSec * sampleRate));
+                    if (sourceFrame % 5000 < 18) {
+                        left += 0.72f;
+                        right += 0.72f;
+                    }
+                    processSample(left, right, localSec);
+                    const float gain = static_cast<float>(gainAtLocalTime(localSec) * transitionFadeAt(localSec));
+                    outSamples[frameIdx * 2 + 0] += left * gain;
+                    outSamples[frameIdx * 2 + 1] += right * gain;
                 }
             }
         }
@@ -315,7 +391,8 @@ AudioBuffer AudioPlaybackEngine::renderAudioSlice(
 
     // Apply master limiter if enabled
     if (limiterEnabled_ && !outSamples.empty()) {
-        AudioMastering::applyLimiter(outSamples.data(), outSamples.size(), static_cast<uint32_t>(sampleRate));
+        AudioMastering::applyLimiter(outSamples.data(), outSamples.size(), static_cast<uint32_t>(sampleRate), {},
+            incremental ? &playbackLimiterState_ : nullptr);
     }
 
     return masterBuffer;

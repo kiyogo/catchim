@@ -259,6 +259,9 @@
 #include "editor/core/EditorAppStoreEngine.h"
 #include <cstdlib>
 #include <iostream>
+#ifdef HAVE_QT6
+#include <QGuiApplication>
+#endif
 #include <cstring>
 #include <cmath>
 
@@ -435,6 +438,8 @@ void runSerializationTests() {
     clip.setParam<double>("transform.scaleX", 1.5);
     tl->addClip(tl->mainTrack().id(), std::move(clip));
 
+    tl->mainTrack().setLocked(true);
+
     // Serialize
     std::string jsonStr = ProjectSerializer::serialize(project);
     TEST_ASSERT(!jsonStr.empty());
@@ -453,6 +458,7 @@ void runSerializationTests() {
     const Timeline* loadedTl = loaded.activeTimeline();
     TEST_ASSERT(loadedTl != nullptr);
     TEST_ASSERT(loadedTl->mainTrack().clips().size() == 1);
+    TEST_ASSERT(loadedTl->mainTrack().isLocked());
     const Clip& loadedClip = loadedTl->mainTrack().clips()[0];
     TEST_ASSERT(loadedClip.id() == cid);
     TEST_ASSERT(loadedClip.startTime().toSeconds() == 1.0);
@@ -6102,6 +6108,11 @@ void runExportCanvasGeometryResolverTests() {
     auto resVert720 = ExportCanvasGeometryResolver::resolveExportCanvasSize(sourceVertical, ExportResolutionPreset::P720);
     TEST_ASSERT(resVert720.width == 406 && resVert720.height == 720);
 
+    auto resSquare720 = ExportCanvasGeometryResolver::resolveExportCanvasSize(source1080, 720, 1.0);
+    TEST_ASSERT(resSquare720.width == 720 && resSquare720.height == 720);
+    auto resFallback720 = ExportCanvasGeometryResolver::resolveExportCanvasSize(source1080, 720, 0.0);
+    TEST_ASSERT(resFallback720.width == 1280 && resFallback720.height == 720);
+
     // 4. MIME type and Extension
     TEST_ASSERT(ExportCanvasGeometryResolver::getExportMimeType(ExportFormat::MP4) == "video/mp4");
     TEST_ASSERT(ExportCanvasGeometryResolver::getExportMimeType(ExportFormat::WebM) == "video/webm");
@@ -10957,9 +10968,10 @@ void runTranscriptionServiceTests() {
     int progressCalls = 0;
     auto resultEmpty = service.transcribe({}, "en", "whisper-tiny", [&](const TranscriptionProgress& p) {
         ++progressCalls;
-        TEST_ASSERT(p.status == TranscriptionStatus::LoadingModel || p.status == TranscriptionStatus::Complete);
+        TEST_ASSERT(p.status == TranscriptionStatus::Error);
     });
     TEST_ASSERT(resultEmpty.segments.empty());
+    TEST_ASSERT(!resultEmpty.error.empty());
     TEST_ASSERT(progressCalls > 0);
 
     // Audio data with cancel test
@@ -10968,14 +10980,20 @@ void runTranscriptionServiceTests() {
     auto resultCancel = service.transcribe({0.1f, 0.2f, 0.3f}, "vi", "whisper-small");
     TEST_ASSERT(resultCancel.segments.empty());
 
-    // Successful transcription simulation
+    // Real speech recognition is provided by the browser WASM worker.
     service.reset();
     TEST_ASSERT(!service.isCancelled());
     std::vector<float> audioData(16000, 0.05f); // 1 second of audio
     auto result = service.transcribe(audioData, "en", "whisper-small");
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
     TEST_ASSERT(!result.text.empty());
     TEST_ASSERT(result.segments.size() == 1);
     TEST_ASSERT(result.segments[0].end >= 1.0);
+#else
+    TEST_ASSERT(result.text.empty());
+    TEST_ASSERT(result.segments.empty());
+    TEST_ASSERT(!result.error.empty());
+#endif
 
     std::cout << "[PASS] runTranscriptionServiceTests" << std::endl;
 }
@@ -13040,7 +13058,10 @@ void runEditorAppStoreEngineTests() {
     std::cout << "[PASS] runEditorAppStoreEngineTests" << std::endl;
 }
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifdef HAVE_QT6
+    QGuiApplication application(argc, argv);
+#endif
     std::cout << "Starting Catchim C++ Core & Editor Parity Tests..." << std::endl;
     runTimeTests();
     runBezierTests();

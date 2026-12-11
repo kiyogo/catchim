@@ -618,6 +618,7 @@ add_library(catchim_audio STATIC
     src/audio/AudioRetimeEngine.h
     src/audio/AudioMastering.cpp
     src/audio/AudioMastering.h
+    src/audio/AudioProcessingPresets.cpp
     src/audio/AudioPlaybackEngine.cpp
     src/audio/AudioPlaybackEngine.h
     src/audio/AudioDucker.cpp

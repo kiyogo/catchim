@@ -5,6 +5,7 @@
 #include "editor/timeline/Timeline.h"
 #include "audio/AudioBuffer.h"
 #include "audio/AudioMastering.h"
+#include "audio/AudioProcessingPresets.h"
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -28,6 +29,11 @@ public:
     static double dBToLinear(double db);
     static double linearToDb(double linear);
 
+    // Resolve an index relative to a decoded window without repeatedly
+    // converting each sample from a floating-point time in seconds.
+    static int64_t sourceFrameIndex(double startFrame, double windowStartFrame,
+                                    double speed, size_t offset, bool reversed) noexcept;
+
     static double resolveEffectiveAudioGain(
         const editor::Clip& clip,
         bool trackMuted,
@@ -46,13 +52,18 @@ public:
 
     void setMasterLimiterEnabled(bool enabled) { limiterEnabled_ = enabled; }
     bool isMasterLimiterEnabled() const { return limiterEnabled_; }
+    void resetPlaybackState() noexcept {
+        playbackLimiterState_ = {};
+        clipProcessingStates_.clear();
+    }
 
     AudioBuffer renderAudioSlice(
         const editor::Timeline& timeline,
         core::TimelineTime startTime,
         core::TimelineTime duration,
         int sampleRate = 48000,
-        const media::MediaLibrary* mediaLibrary = nullptr
+        const media::MediaLibrary* mediaLibrary = nullptr,
+        bool incremental = false
     );
 
 private:
@@ -77,6 +88,8 @@ private:
 
     float masterVolume_{1.0f};
     bool limiterEnabled_{true};
+    LimiterState playbackLimiterState_{};
+    std::unordered_map<std::string, AudioProcessingState> clipProcessingStates_;
     std::mutex pitchBufferMutex_;
     std::unordered_map<std::string, PreparedPitchBuffer> pitchBuffers_;
     size_t pitchBufferBytes_{0};

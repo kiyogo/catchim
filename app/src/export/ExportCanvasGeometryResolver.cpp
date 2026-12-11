@@ -46,6 +46,24 @@ editor::CanvasSize ExportCanvasGeometryResolver::resolveExportCanvasSize(
     return editor::CanvasSize{targetWidth, targetHeight};
 }
 
+editor::CanvasSize ExportCanvasGeometryResolver::resolveExportCanvasSize(
+    editor::CanvasSize sourceSize,
+    int targetHeight,
+    double targetAspectRatio
+) noexcept {
+    if (sourceSize.width <= 0 || sourceSize.height <= 0) {
+        sourceSize = editor::CanvasSize{1920, 1080};
+    }
+    const int resolvedHeight = roundToEven(targetHeight > 0 ? targetHeight : sourceSize.height);
+    const double sourceAspectRatio = static_cast<double>(sourceSize.width) / sourceSize.height;
+    const double aspectRatio = std::isfinite(targetAspectRatio) && targetAspectRatio > 0.0
+        ? targetAspectRatio : sourceAspectRatio;
+    return editor::CanvasSize{
+        roundToEven(static_cast<double>(resolvedHeight) * aspectRatio),
+        resolvedHeight
+    };
+}
+
 std::string_view ExportCanvasGeometryResolver::getExportMimeType(ExportFormat format) noexcept {
     switch (format) {
         case ExportFormat::MP4:           return "video/mp4";

@@ -42,6 +42,14 @@ Each command returns one JSON line. Check the response's `error` field and curre
 
 ## Control the native Qt timeline
 
+Build the desktop binary and its regression tests from the repository root using a native Qt 6 SDK with development files for Core, Gui, Widgets, Svg, OpenGL and Network. Set CMake's `CMAKE_PREFIX_PATH` to the SDK if it is installed outside the system search paths.
+
+```sh
+cmake -S app -B /path/to/build
+cmake --build /path/to/build --target catchim_app catchim_tests catchim_vecp_regression
+ctest --test-dir /path/to/build -R '^(CatchimCoreTests|CatchimVecpDesktop)$' --output-on-failure
+```
+
 Launch the native `Catchim` executable with `--vecp` to enable a private local socket for the current desktop session. Open a project in Catchim, connect to the address printed after `VECP_SOCKET=`, and send VECP JSON Lines. The app uses a Unix-domain socket on Unix and a named pipe on Windows. It accepts one same-user connection at a time.
 
 Send `capabilities` and `timeline.inspect` to get the supported subset, project frame rate, active-scene tracks and clip IDs. Then send an `actions.apply` request with the observed `revision`. Use a video clip ID from the observation, a frame offset inside that clip, and an unused right clip ID.

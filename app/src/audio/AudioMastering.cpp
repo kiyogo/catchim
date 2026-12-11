@@ -52,7 +52,8 @@ void AudioMastering::applyLimiter(
     float* samples,
     size_t count,
     uint32_t sampleRate,
-    const LimiterConfig& config
+    const LimiterConfig& config,
+    LimiterState* state
 ) noexcept {
     if (!samples || count == 0 || sampleRate == 0) return;
 
@@ -61,7 +62,7 @@ void AudioMastering::applyLimiter(
     double releaseCoeff = std::exp(-1.0 / (sampleRate * std::max(1e-5, config.releaseSec)));
     double headroom = std::clamp(config.outputHeadroom, 0.1, 1.0);
 
-    double env = 0.0;
+    double env = state ? state->envelope : 0.0;
     for (size_t i = 0; i < count; ++i) {
         double rectified = std::abs(static_cast<double>(samples[i]));
         if (rectified > env) {
@@ -82,6 +83,7 @@ void AudioMastering::applyLimiter(
         else if (out < -headroom) out = -headroom;
         samples[i] = static_cast<float>(out);
     }
+    if (state) state->envelope = env;
 }
 
 void AudioMastering::normalizePeak(

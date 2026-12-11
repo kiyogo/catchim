@@ -63,7 +63,7 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
                              {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
                              {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()}});
         }
-        tracks.push_back({{"id", track->id().str()}, {"clips", std::move(clips)}});
+        tracks.push_back({{"id", track->id().str()}, {"locked", track->isLocked()}, {"clips", std::move(clips)}});
     }
     return {{"project", project.metadata().id.str()}, {"scene", project.currentSceneId().str()},
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},

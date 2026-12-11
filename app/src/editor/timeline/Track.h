@@ -67,6 +67,9 @@ public:
     bool insertClip(Clip clip);
     std::optional<Clip> removeClip(const core::ClipId& clipId);
 
+    bool isLocked() const noexcept { return locked_; }
+    void setLocked(bool locked) noexcept { locked_ = locked; }
+
     bool acceptsClipType(ClipType clipType) const noexcept;
 
     core::TimelineTime maxEndTime() const noexcept;
@@ -79,6 +82,7 @@ private:
     std::string name_;
     bool muted_{false};
     bool hidden_{false};
+    bool locked_{false};
     std::vector<Clip> clips_;
 };
 

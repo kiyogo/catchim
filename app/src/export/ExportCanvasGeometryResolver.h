@@ -34,6 +34,14 @@ public:
         int targetHeight
     ) noexcept;
 
+    // Resolves an explicit aspect ratio at the requested output height.
+    // Invalid ratios fall back to the source ratio.
+    static editor::CanvasSize resolveExportCanvasSize(
+        editor::CanvasSize sourceSize,
+        int targetHeight,
+        double targetAspectRatio
+    ) noexcept;
+
     // Maps preset to standard height pixel value (or 0 for Source)
     static int getPresetTargetHeight(ExportResolutionPreset preset) noexcept;
 

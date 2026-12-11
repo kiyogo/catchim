@@ -178,8 +178,13 @@ const CompositorOutput& RenderEngine::renderFrame(
         }
         layer.transform.positionX = resolvedTransform.positionX;
         layer.transform.positionY = resolvedTransform.positionY;
-        const double outputScaleX=static_cast<double>(compositor_.width())/std::max(1,project.settings().canvasSize.width);
-        const double outputScaleY=static_cast<double>(compositor_.height())/std::max(1,project.settings().canvasSize.height);
+        double outputScaleX=static_cast<double>(compositor_.width())/std::max(1,project.settings().canvasSize.width);
+        double outputScaleY=static_cast<double>(compositor_.height())/std::max(1,project.settings().canvasSize.height);
+        if (fitSourceToOutput_) {
+            const double fitScale = std::min(outputScaleX, outputScaleY);
+            outputScaleX = fitScale;
+            outputScaleY = fitScale;
+        }
         layer.transform.positionX*=outputScaleX;layer.transform.positionY*=outputScaleY;
         layer.transform.scaleX = resolvedTransform.scaleX;
         layer.transform.scaleY = resolvedTransform.scaleY;

@@ -23,6 +23,17 @@ struct CompositorOutput {
     std::vector<uint8_t> rgbaPixels;
 };
 
+struct ColorGradingSettings {
+    double brightness{0.0};
+    double contrast{0.0};
+    double saturation{0.0};
+    double exposure{0.0};
+    double temperature{0.0};
+    double tint{0.0};
+    double hue{0.0};
+    double gamma{1.0};
+};
+
 class Compositor {
 public:
     Compositor(int32_t width = 1920, int32_t height = 1080);
@@ -45,6 +56,13 @@ public:
         double brightness,
         double contrast,
         double saturation
+    );
+
+    static void applyColorGrading(
+        uint8_t* pixels,
+        int32_t w,
+        int32_t h,
+        const ColorGradingSettings& settings
     );
 
     static void applyVignette(
@@ -71,6 +89,13 @@ public:
         double sigmaY
     );
 
+    static void applySharpen(
+        uint8_t* pixels,
+        int32_t w,
+        int32_t h,
+        double amount
+    );
+
     static void applyChromaKey(
         uint8_t* pixels,
         int32_t w,
@@ -79,7 +104,8 @@ public:
         uint8_t keyG,
         uint8_t keyB,
         double threshold = 0.4,
-        double smoothness = 0.1
+        double smoothness = 0.1,
+        double spill = 0.0
     );
 
     static void applyGrayscale(

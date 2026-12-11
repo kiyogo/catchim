@@ -105,6 +105,7 @@ nlohmann::json trackToJson(const Track& track) {
     j["type"] = trackTypeToString(track.type());
     j["muted"] = track.isMuted();
     j["hidden"] = track.isHidden();
+    j["locked"] = track.isLocked();
     nlohmann::json elements = nlohmann::json::array();
     for (const auto& clip : track.clips()) {
         elements.push_back(clipToJson(clip));
@@ -120,6 +121,7 @@ Track trackFromJson(const nlohmann::json& j) {
     Track track(std::move(id), type, std::move(name));
     track.setMuted(j.value("muted", false));
     track.setHidden(j.value("hidden", false));
+    track.setLocked(j.value("locked", false));
     if (j.contains("elements") && j["elements"].is_array()) {
         for (const auto& el : j["elements"]) {
             track.insertClip(clipFromJson(el));

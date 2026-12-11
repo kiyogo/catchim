@@ -220,6 +220,83 @@ void Compositor::applyColorGrading(
     }
 }
 
+void Compositor::applyColorGrading(
+    uint8_t* pixels,
+    int32_t w,
+    int32_t h,
+    const ColorGradingSettings& settings
+) {
+    if (!pixels || w <= 0 || h <= 0) return;
+
+    const auto bounded = [](double value, double minimum, double maximum, double fallback) {
+        return std::clamp(std::isfinite(value) ? value : fallback, minimum, maximum);
+    };
+    const float brightness = static_cast<float>(bounded(settings.brightness, -1.0, 1.0, 0.0));
+    const float contrast = static_cast<float>(bounded(settings.contrast, -1.0, 1.0, 0.0));
+    const float saturation = static_cast<float>(bounded(settings.saturation, -1.0, 2.0, 0.0));
+    const float exposure = static_cast<float>(bounded(settings.exposure, -4.0, 4.0, 0.0));
+    const float temperature = static_cast<float>(bounded(settings.temperature, -1.0, 1.0, 0.0));
+    const float tint = static_cast<float>(bounded(settings.tint, -1.0, 1.0, 0.0));
+    const float hue = static_cast<float>(bounded(settings.hue, -180.0, 180.0, 0.0));
+    const float gamma = static_cast<float>(bounded(settings.gamma, 0.1, 3.0, 1.0));
+
+    if (brightness == 0.0f && contrast == 0.0f && saturation == 0.0f && exposure == 0.0f &&
+        temperature == 0.0f && tint == 0.0f && hue == 0.0f && gamma == 1.0f) return;
+
+    const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const float exposureMultiplier = std::pow(2.0f, exposure);
+    const float saturationFactor = 1.0f + saturation;
+    const float inverseGamma = 1.0f / gamma;
+    const bool rotateHue = std::abs(hue) > 0.001f;
+    const float hueRadians = hue * 0.017453292519943295f;
+    const float cosineHue = std::cos(hueRadians);
+    const float sineHue = std::sin(hueRadians);
+
+    for (size_t i = 0; i < pixelCount; ++i) {
+        const size_t index = i * 4;
+        float r = pixels[index + 0] / 255.0f;
+        float g = pixels[index + 1] / 255.0f;
+        float b = pixels[index + 2] / 255.0f;
+
+        r = r * exposureMultiplier + brightness;
+        g = g * exposureMultiplier + brightness;
+        b = b * exposureMultiplier + brightness;
+
+        r = (r - 0.5f) * (1.0f + contrast) + 0.5f;
+        g = (g - 0.5f) * (1.0f + contrast) + 0.5f;
+        b = (b - 0.5f) * (1.0f + contrast) + 0.5f;
+
+        r *= 1.0f + temperature * 0.1f;
+        g *= 1.0f + tint * 0.1f;
+        b *= 1.0f - temperature * 0.1f;
+
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        r = luma + (r - luma) * saturationFactor;
+        g = luma + (g - luma) * saturationFactor;
+        b = luma + (b - luma) * saturationFactor;
+
+        if (rotateHue) {
+            const float u = -0.14713f * r - 0.28886f * g + 0.436f * b;
+            const float v = 0.615f * r - 0.51499f * g - 0.10001f * b;
+            const float rotatedU = u * cosineHue - v * sineHue;
+            const float rotatedV = u * sineHue + v * cosineHue;
+            r = luma + 1.13983f * rotatedV;
+            g = luma - 0.39465f * rotatedU - 0.58060f * rotatedV;
+            b = luma + 2.03211f * rotatedU;
+        }
+
+        if (std::abs(gamma - 1.0f) > 0.001f) {
+            r = std::pow(std::max(r, 0.0f), inverseGamma);
+            g = std::pow(std::max(g, 0.0f), inverseGamma);
+            b = std::pow(std::max(b, 0.0f), inverseGamma);
+        }
+
+        pixels[index + 0] = static_cast<uint8_t>(std::lround(std::clamp(r, 0.0f, 1.0f) * 255.0f));
+        pixels[index + 1] = static_cast<uint8_t>(std::lround(std::clamp(g, 0.0f, 1.0f) * 255.0f));
+        pixels[index + 2] = static_cast<uint8_t>(std::lround(std::clamp(b, 0.0f, 1.0f) * 255.0f));
+    }
+}
+
 void Compositor::applyVignette(
     uint8_t* pixels,
     int32_t w,
@@ -326,6 +403,48 @@ void Compositor::applyGaussianBlur(
     std::memcpy(pixels, current.data(), byteCount);
 }
 
+void Compositor::applySharpen(uint8_t* pixels, int32_t w, int32_t h, double amount) {
+    if (!pixels || w <= 0 || h <= 0 || !std::isfinite(amount) || amount <= 0.0) return;
+
+    const float strength = static_cast<float>(std::clamp(amount, 0.0, 2.0));
+    if (strength <= 0.0f) return;
+
+    const size_t rowSize = static_cast<size_t>(w) * 4;
+    std::vector<uint8_t> previousRow(rowSize);
+    std::vector<uint8_t> currentRow(rowSize);
+    std::vector<uint8_t> nextRow(rowSize);
+    std::copy_n(pixels, rowSize, previousRow.begin());
+    std::copy_n(pixels, rowSize, currentRow.begin());
+    std::copy_n(pixels + (h > 1 ? rowSize : 0), rowSize, nextRow.begin());
+
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            const size_t index = static_cast<size_t>(x) * 4;
+            const size_t leftIndex = static_cast<size_t>(std::max(0, x - 1)) * 4;
+            const size_t rightIndex = static_cast<size_t>(std::min(w - 1, x + 1)) * 4;
+            for (size_t channel = 0; channel < 3; ++channel) {
+                const float center = currentRow[index + channel] / 255.0f;
+                const float neighborMean = (
+                    currentRow[leftIndex + channel] / 255.0f +
+                    currentRow[rightIndex + channel] / 255.0f +
+                    previousRow[index + channel] / 255.0f +
+                    nextRow[index + channel] / 255.0f) * 0.25f;
+                const float sharpened = std::clamp(
+                    center + strength * (center - neighborMean), 0.0f, 1.0f);
+                pixels[static_cast<size_t>(y) * rowSize + index + channel] =
+                    static_cast<uint8_t>(std::lround(sharpened * 255.0f));
+            }
+        }
+
+        if (y + 1 < h) {
+            previousRow.swap(currentRow);
+            currentRow.swap(nextRow);
+            const int32_t sourceRow = y + 2 < h ? y + 2 : y + 1;
+            std::copy_n(pixels + static_cast<size_t>(sourceRow) * rowSize, rowSize, nextRow.begin());
+        }
+    }
+}
+
 void Compositor::applyChromaKey(
     uint8_t* pixels,
     int32_t w,
@@ -334,7 +453,8 @@ void Compositor::applyChromaKey(
     uint8_t keyG,
     uint8_t keyB,
     double threshold,
-    double smoothness
+    double smoothness,
+    double spill
 ) {
     if (!pixels || w <= 0 || h <= 0) return;
     size_t total = w * h;
@@ -342,8 +462,9 @@ void Compositor::applyChromaKey(
     float kR = keyR / 255.0f;
     float kG = keyG / 255.0f;
     float kB = keyB / 255.0f;
-    float thresh = static_cast<float>(threshold);
+    float thresh = std::clamp(static_cast<float>(threshold), 0.01f, 1.0f);
     float smooth = std::max(0.001f, static_cast<float>(smoothness));
+    float spillAmount = std::clamp(static_cast<float>(spill), 0.0f, 1.0f);
 
     for (size_t i = 0; i < total; ++i) {
         float r = pixels[i * 4 + 0] / 255.0f;
@@ -353,6 +474,11 @@ void Compositor::applyChromaKey(
         float dist = std::sqrt((r - kR) * (r - kR) + (g - kG) * (g - kG) + (b - kB) * (b - kB));
         float mask = std::clamp((dist - thresh) / smooth, 0.0f, 1.0f);
 
+        if (spillAmount > 0.0f && mask < 1.0f) {
+            const float excess = std::max(0.0f, g - std::max(r, b));
+            g -= excess * spillAmount * (1.0f - mask);
+            pixels[i * 4 + 1] = static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f));
+        }
         pixels[i * 4 + 3] = static_cast<uint8_t>(pixels[i * 4 + 3] * mask);
     }
 }

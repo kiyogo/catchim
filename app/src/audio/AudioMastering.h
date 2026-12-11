@@ -16,6 +16,10 @@ struct LimiterConfig {
     double outputHeadroom{0.98};
 };
 
+struct LimiterState {
+    double envelope{0.0};
+};
+
 class AudioMastering {
 public:
     static float computePeak(const float* samples, size_t count) noexcept;
@@ -38,7 +42,8 @@ public:
         float* samples,
         size_t count,
         uint32_t sampleRate,
-        const LimiterConfig& config = {}
+        const LimiterConfig& config = {},
+        LimiterState* state = nullptr
     ) noexcept;
 
     static void normalizePeak(

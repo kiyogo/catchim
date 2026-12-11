@@ -65,8 +65,8 @@ private:
     TimelinePanel* timelinePanel_{nullptr};
 
     QTimer* tickTimer_{nullptr};
+    QString activeProjectPath_;
 };
 
 } // namespace catchim::ui
 #endif
-    QString activeProjectPath_;

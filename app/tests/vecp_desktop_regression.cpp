@@ -203,6 +203,19 @@ void run() {
     require(engine.addClip(timeline->mainTrack().id(),
                            editor::Clip(neighbor, editor::ClipType::Video, "Next", start + duration, offset)),
             "could not place a neighbor for non-ripple trim");
+    timeline->mainTrack().setLocked(true);
+    engine.notifyTimelineChanged();
+    const auto locked = observation();
+    require(locked["result"]["tracks"][0]["locked"] == true, "VECP observation missed the locked track");
+    const auto lockedRevision = locked.at("revision").get<std::uint64_t>();
+    const auto rejected = client.request({{"type", "actions.apply"}, {"expected_revision", lockedRevision},
+        {"actions", json::array({{{"type", "timeline.trim"}, {"clip", id.str()},
+                                  {"source", {{"start", 8}, {"end", 28}}}}})}});
+    require(rejected["error"]["code"] == "invalid_action" && observation() == locked,
+            "VECP trim modified a locked track");
+    timeline->mainTrack().setLocked(false);
+    engine.notifyTimelineChanged();
+
     const auto beforeTrim = observation();
     const auto trimRevision = beforeTrim.at("revision").get<std::uint64_t>();
     const auto historyBeforeTrim = engine.history().undoIndex();

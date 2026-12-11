@@ -14,6 +14,7 @@ public:
     explicit RenderEngine(int32_t width = 1920, int32_t height = 1080);
 
     void setCanvasSize(int32_t width, int32_t height);
+    void setFitSourceToOutput(bool enabled) noexcept { fitSourceToOutput_ = enabled; }
     // A preview/export worker owns its decoder; thumbnail seeking must not
     // serialize playback behind an unrelated shared decoder mutex.
     void setVideoDecoder(media::NativeVideoDecoder* decoder) { decoder_=decoder; }
@@ -31,6 +32,7 @@ public:
 private:
     Compositor compositor_;
     media::NativeVideoDecoder* decoder_{nullptr};
+    bool fitSourceToOutput_{false};
 };
 
 } // namespace catchim::render

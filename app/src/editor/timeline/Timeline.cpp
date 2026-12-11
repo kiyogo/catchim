@@ -111,7 +111,7 @@ std::optional<Track> Timeline::extractTrack(const core::TrackId& trackId) {
 
 bool Timeline::addClip(const core::TrackId& trackId, Clip clip) {
     Track* track = findTrack(trackId);
-    if (!track) return false;
+    if (!track || track->isLocked()) return false;
     return track->insertClip(std::move(clip));
 }
 
@@ -146,7 +146,7 @@ bool Timeline::moveClip(
 ) {
     Track* srcTrack = findTrackContainingClip(clipId);
     Track* dstTrack = findTrack(targetTrackId);
-    if (!srcTrack || !dstTrack) return false;
+    if (!srcTrack || !dstTrack || srcTrack->isLocked() || dstTrack->isLocked()) return false;
 
     Clip* clip = srcTrack->findClip(clipId);
     if (!clip) return false;
@@ -174,7 +174,7 @@ bool Timeline::moveClip(
 
 bool Timeline::trimClipStart(const core::ClipId& clipId, core::TimelineTime newStartTime) {
     Track* track = findTrackContainingClip(clipId);
-    if (!track) return false;
+    if (!track || track->isLocked()) return false;
 
     Clip* clip = track->findClip(clipId);
     if (!clip) return false;
@@ -204,7 +204,7 @@ bool Timeline::trimClipEnd(const core::ClipId& clipId, core::TimelineTime newDur
     if (newDuration.ticks() <= 0) return false;
 
     Track* track = findTrackContainingClip(clipId);
-    if (!track) return false;
+    if (!track || track->isLocked()) return false;
 
     Clip* clip = track->findClip(clipId);
     if (!clip) return false;
@@ -227,7 +227,7 @@ std::pair<std::optional<core::ClipId>, std::optional<core::ClipId>> Timeline::sp
     std::optional<core::ClipId> requestedRightId
 ) {
     Track* track = findTrackContainingClip(clipId);
-    if (!track) return {std::nullopt, std::nullopt};
+    if (!track || track->isLocked()) return {std::nullopt, std::nullopt};
 
     Clip* clip = track->findClip(clipId);
     if (!clip) return {std::nullopt, std::nullopt};

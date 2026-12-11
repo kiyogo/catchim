@@ -13,8 +13,10 @@ target_link_libraries(catchim_tests PRIVATE
 )
 if(HAVE_QT6)
     target_link_libraries(catchim_tests PRIVATE Qt6::Core Qt6::Gui)
+    add_test(NAME CatchimCoreTests COMMAND catchim_tests -platform offscreen)
+else()
+    add_test(NAME CatchimCoreTests COMMAND catchim_tests)
 endif()
-add_test(NAME CatchimCoreTests COMMAND catchim_tests)
 
 add_executable(catchim_empirical_test
     empirical_challenge_test.cpp

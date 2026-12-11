@@ -360,6 +360,8 @@ bool EditorEngine::deleteSelectedClips() {
     deselectAll();
 
     for (const auto& cid : toDelete) {
+        const auto* track = tl->findTrackContainingClip(cid);
+        if (!track || track->isLocked()) continue;
         auto cmd = std::make_unique<DeleteClipCommand>(*tl, cid);
         history_.execute(std::move(cmd));
     }
@@ -375,7 +377,7 @@ bool EditorEngine::duplicateSelectedClips() {
     std::vector<core::ClipId> newSelected;
     for (const auto& cid : selectedClipIds_) {
         Track* track = tl->findTrackContainingClip(cid);
-        if (!track) continue;
+        if (!track || track->isLocked()) continue;
         const Clip* clip = track->findClip(cid);
         if (!clip) continue;
 
