@@ -83,6 +83,74 @@ void pressKey(QWidget& widget, int key, Qt::KeyboardModifiers modifiers = Qt::No
     require(event.isAccepted(), "native key handler rejected the shortcut");
 }
 
+void runOrder(const QString& videoPath) {
+    editor::EditorEngine engine;
+    media::MediaLibrary library;
+    auto asset = media::MediaProbe::probe(videoPath.toStdString());
+    require(asset.ok() && asset.value()->hasVideo(), "could not import order fixture");
+    library.addAsset(asset.value());
+    engine.project().settings().fps = {30000, 1001};
+    auto* timeline = engine.activeTimeline();
+    const auto aDuration = TimelineTime::fromTicks(40040);
+    const auto bDuration = TimelineTime::fromTicks(80080);
+    const core::ClipId a("shot-a"), b("shot-b");
+    for (auto clip : {editor::Clip(a, editor::ClipType::Video, "A", TimelineTime::zero(), aDuration, bDuration),
+                      editor::Clip(b, editor::ClipType::Video, "B", aDuration, bDuration)}) {
+        clip.setMediaId(asset.value()->id());
+        clip.setSourceDuration(asset.value()->duration());
+        require(engine.addClip(timeline->mainTrack().id(), std::move(clip)), "could not place order fixture");
+    }
+    QTemporaryDir temp;
+    const auto log = temp.filePath("order.jsonl");
+    vecp::TrainingRecorder recorder(engine, library);
+    require(temp.isValid() && recorder.start(log) && recorder.recordOrder(), "could not record the native order");
+    QFile file(log);
+    require(file.open(QIODevice::ReadOnly), "could not read the order record");
+    const auto annotation = json::parse(file.readLine().toStdString());
+    require(annotation["schema"] == "kiyoedit.order/1" && annotation["operation"] == "order" &&
+            annotation["clips"][0]["clip"] == a.str() && annotation["clips"][0]["path"] == videoPath.toStdString() &&
+            annotation["clips"][0]["source_in_ticks"] == bDuration.ticks() &&
+            annotation["clips"][1]["clip"] == b.str() && annotation["clips"][1]["duration_ticks"] == bDuration.ticks(),
+            "order annotation lost its source ranges");
+
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not open order socket");
+    Client client(server.address());
+    const auto request = [&](json actions, std::uint64_t revision) {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", revision},
+                               {"actions", std::move(actions)}});
+    };
+    const auto reversal = json{{"type", "timeline.reorder"}, {"clips", {b.str(), a.str()}}};
+    const auto single = json::array({reversal});
+    const auto original = engine.saveProjectToJson();
+    const auto revision = engine.editRevision();
+    const auto history = engine.history().undoIndex();
+    require(request(single, revision - 1)["error"]["code"] == "revision_conflict", "reorder accepted a stale revision");
+    auto duplicate = reversal;
+    duplicate["clips"] = {a.str(), a.str()};
+    require(request(json::array({duplicate}), revision)["error"]["code"] == "invalid_action" &&
+            request(json::array({reversal, reversal}), revision)["error"]["code"] == "invalid_action" &&
+            engine.editRevision() == revision && engine.saveProjectToJson() == original,
+            "reorder accepted malformed input or disturbed the timeline");
+    timeline->mainTrack().setLocked(true);
+    require(request(single, engine.editRevision())["error"]["code"] == "invalid_action" && !recorder.recordOrder(),
+            "reorder or capture accepted a locked scene");
+    timeline->mainTrack().setLocked(false);
+
+    const auto result = request(single, revision);
+    require(result["result"]["clips"] == reversal["clips"] && result["revision"] == revision + 1 &&
+            result["result"]["duration_ticks"] == (aDuration + bDuration).ticks() &&
+            timeline->findClip(b)->startTime() == TimelineTime::zero() &&
+            timeline->findClip(a)->startTime() == bDuration && timeline->findClip(a)->trimStart() == bDuration &&
+            engine.history().undoIndex() == history + 1 && file.atEnd(),
+            "reorder lost source range, duration or history, or produced a manual label");
+    require(request(single, engine.editRevision())["revision"] == engine.editRevision() &&
+            engine.history().undoIndex() == history + 1, "reordering to the current order added history");
+    const auto ordered = engine.saveProjectToJson();
+    require(engine.undo() && engine.saveProjectToJson() == original && engine.redo() &&
+            engine.saveProjectToJson() == ordered, "order history did not round-trip");
+}
+
 void run() {
     QTemporaryDir temp;
     require(temp.isValid(), "unable to create a fixture directory");
@@ -92,6 +160,7 @@ void run() {
                              "color=c=red:s=96x64:r=30000/1001:d=2.002", "-c:v", "mpeg4", videoPath});
     require(ffmpeg.waitForFinished(10000) && ffmpeg.exitStatus() == QProcess::NormalExit &&
             ffmpeg.exitCode() == 0, "ffmpeg could not generate the video fixture");
+    runOrder(videoPath);
 
     editor::EditorEngine engine;
     media::MediaLibrary library;
@@ -132,7 +201,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();

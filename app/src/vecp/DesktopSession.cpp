@@ -6,6 +6,7 @@
 #include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
 #include <initializer_list>
+#include <unordered_map>
 #include <limits>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
@@ -77,6 +78,7 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
             {"canvas", {{"width", project.settings().canvasSize.width}, {"height", project.settings().canvasSize.height}}},
             {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)},
+            {"orderable", isOrderableScene(timeline)},
             {"video_sources", std::move(videoSources)}, {"selected_clips", std::move(selection)}};
 }
 
@@ -177,6 +179,23 @@ std::string mediaPath(const media::MediaAsset& asset) {
     return {path.begin(), path.end()};
 }
 
+bool isOrderableScene(const editor::Timeline& timeline) {
+    const auto& main = timeline.mainTrack();
+    if (main.isLocked() || main.isHidden() || !timeline.bookmarks().empty() ||
+        main.clips().size() < 2 || main.clips().size() > maxBatch) return false;
+    for (const auto* track : timeline.allTracks()) {
+        if (track != &main && !track->clips().empty()) return false;
+    }
+    std::int64_t cursor = 0;
+    for (const auto& clip : main.clips()) {
+        const auto duration = clip.duration().ticks();
+        if (!isPlainVideo(clip) || clip.startTime().ticks() != cursor || clip.trimStart().ticks() < 0 ||
+            duration <= 0 || duration > std::numeric_limits<std::int64_t>::max() - cursor) return false;
+        cursor += duration;
+    }
+    return true;
+}
+
 bool isPlainVideo(const editor::Clip& clip) {
     return clip.type() == editor::ClipType::Video && clip.getParam("speed", 1.0) == 1.0 &&
            !clip.getParam("reversed", false) && clip.animationChannels().empty();
@@ -213,7 +232,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply", "project.save"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
-                                {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps"}},
+                                {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder"}},
                                 {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
@@ -273,6 +292,51 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
     }
     const auto rate = engine_.project().settings().fps;
     if (!validRate(rate)) return error("invalid_timebase", "Project FPS is outside the VECP range");
+
+    const auto& first = actions.front();
+    if (first.is_object() && first.contains("type") && first["type"] == "timeline.reorder") {
+        if (actions.size() != 1 || !fields(first, {"type", "clips"}) || !first["clips"].is_array()) {
+            return actionError(0, "invalid_action", "Reorder must be the only action and supply a clip order");
+        }
+        if (!isOrderableScene(*timeline)) {
+            return actionError(0, "invalid_action", "Reorder requires a continuous unlocked video-only scene without bookmarks");
+        }
+        const auto& clips = timeline->mainTrack().clips();
+        const auto& order = first["clips"];
+        if (order.size() != clips.size()) {
+            return actionError(0, "invalid_action", "Supply every main track clip exactly once");
+        }
+
+        std::unordered_map<std::string, const editor::Clip*> remaining;
+        for (const auto& clip : clips) remaining.emplace(clip.id().str(), &clip);
+        std::vector<editor::Clip> placed;
+        placed.reserve(clips.size());
+        auto cursor = TimelineTime::zero();
+        bool changed = false;
+        for (const auto& id : order) {
+            if (!id.is_string()) return actionError(0, "invalid_action", "Each clip ID must be a string");
+            const auto found = remaining.find(id.get_ref<const std::string&>());
+            if (found == remaining.end()) {
+                return actionError(0, "invalid_action", "Supply every main track clip exactly once");
+            }
+            auto clip = *found->second;
+            changed |= clip.startTime() != cursor;
+            clip.setStartTime(cursor);
+            cursor += clip.duration();
+            placed.push_back(std::move(clip));
+            remaining.erase(found);
+        }
+        if (changed) {
+            auto before = timeline->createSnapshot();
+            auto after = before;
+            after.mainTrack.clips() = std::move(placed);
+            if (!engine_.history().execute(std::make_unique<editor::TracksSnapshotCommand>(
+                    *timeline, std::move(before), std::move(after), "KiyoEdit Scene Order"))) {
+                return actionError(0, "invalid_action", "The desktop editor rejected the clip order");
+            }
+        }
+        return reply("result", {{"clips", order}, {"duration_ticks", cursor.ticks()}});
+    }
 
     std::unordered_set<std::string> targets, created;
     auto batch = std::make_unique<editor::BatchCommand>("KiyoEdit Timeline Edits");

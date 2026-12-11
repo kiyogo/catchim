@@ -77,7 +77,7 @@ int Application::run() {
                       << "Options:\n"
                       << "  --help, -h                         Show this help message\n"
                       << "  --vecp                             Enable a local VECP socket in the native Qt editor\n"
-                      << "  --vecp-record <file.jsonl>         Record native Split/Trim and Ctrl+Shift+K for Keep\n"
+                      << "  --vecp-record <file.jsonl>         Record native edits, Ctrl+Shift+K for Keep, Ctrl+Shift+O for Order\n"
                       << "  --open-project <file>             Open a saved project in the native Qt editor\n"
                       << "  --version, -v                      Display engine & project schema version\n"
                       << "  --diagnose <project.json>          Run diagnostics on project file\n"
@@ -198,6 +198,7 @@ int Application::run() {
     }
     std::optional<vecp::TrainingRecorder> recorder;
     std::unique_ptr<QShortcut> keepShortcut;
+    std::unique_ptr<QShortcut> orderShortcut;
     if (recordingPath) {
         auto& active = recorder.emplace(*editorEngine_, *mediaLibrary_);
         if (!active.start(QString::fromLocal8Bit(recordingPath))) {
@@ -210,6 +211,14 @@ int Application::run() {
                 std::cout << "KiyoEdit: recorded a keep decision." << std::endl;
             } else {
                 std::cerr << "KiyoEdit: could not record Keep. Select one forward 1x video clip of at least two frames and check that recording is active.\n";
+            }
+        });
+        orderShortcut = std::make_unique<QShortcut>(QKeySequence("Ctrl+Shift+O"), &mainWindow);
+        QObject::connect(orderShortcut.get(), &QShortcut::activated, &mainWindow, [&recorder] {
+            if (recorder->recordOrder()) {
+                std::cout << "KiyoEdit: recorded the scene order." << std::endl;
+            } else {
+                std::cerr << "KiyoEdit: could not record Order. Use a continuous unlocked video-only scene without bookmarks.\n";
             }
         });
     }

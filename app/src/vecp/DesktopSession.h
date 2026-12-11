@@ -7,12 +7,13 @@
 #include <variant>
 #include <nlohmann/json.hpp>
 
-namespace catchim::editor { class Clip; class EditorEngine; }
+namespace catchim::editor { class Clip; class EditorEngine; class Timeline; }
 namespace catchim::media { class MediaAsset; class MediaLibrary; }
 
 namespace catchim::vecp {
 
 bool isPlainVideo(const editor::Clip& clip);
+bool isOrderableScene(const editor::Timeline& timeline);
 std::string mediaPath(const media::MediaAsset& asset);
 
 struct DesktopExport {

@@ -30,6 +30,7 @@ FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 CHECKPOINT = "kiyoedit.cut-policy/1"
 JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
 FEATURE_CHECKPOINT = "kiyoedit.feature-policy/1"
+ORDER_SCHEMA = "kiyoedit.order/1"
 JOINT_TASKS = ("auto", "assemble")
 TASKS = (*EDIT_TASKS, *JOINT_TASKS)
 SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim",
@@ -140,6 +141,8 @@ def read_labels(paths, task="split"):
                 try:
                     event = json.loads(line)
                     schema = event["schema"]
+                    if schema == ORDER_SCHEMA:
+                        continue
                     if schema not in SCHEMA_ACTIONS:
                         raise ValueError("Unsupported recorder schema")
                     event_id = event["event_id"]
@@ -172,11 +175,11 @@ def read_labels(paths, task="split"):
     return applied
 
 
-def identity(examples, hashes):
-    projects = {hashlib.sha256(example.project.encode()).hexdigest() for example in examples}
+def partition_identity(projects, paths, hashes):
+    projects = {hashlib.sha256(project.encode()).hexdigest() for project in projects}
     sources = set()
-    for example in examples:
-        path = example.segment.path.resolve(strict=True)
+    for path in paths:
+        path = path.resolve(strict=True)
         if not path.is_file():
             raise ValueError(f"Media must be a regular file: {path}")
         if path not in hashes:
@@ -184,6 +187,11 @@ def identity(examples, hashes):
                 hashes[path] = hashlib.file_digest(stream, "sha256").hexdigest()
         sources.add(hashes[path])
     return {"projects": sorted(projects), "sources": sorted(sources)}
+
+
+def identity(examples, hashes):
+    return partition_identity((example.project for example in examples),
+                              (example.segment.path for example in examples), hashes)
 
 
 def require_disjoint(first, second):
@@ -407,15 +415,19 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
                         "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
                         "train_clips": len(train_paths), "seed": seed, "seen": seen, "device": training_device}
+    save_checkpoint(output, best)
+    return {key: value for key, value in best.items() if key not in {"weights", "seen"}}
+
+
+def save_checkpoint(output, state):
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".kiyoedit-", delete=False) as file:
         temp = file.name
         try:
-            torch.save(best, file)
+            torch.save(state, file)
             file.close()
             os.link(temp, output)
         finally:
             os.unlink(temp)
-    return {key: value for key, value in best.items() if key not in {"weights", "seen"}}
 
 
 def torch_epoch(model, optimizer, paths, generator):
@@ -700,10 +712,7 @@ def desktop_targets(timeline, fps, clip_id, scene):
     return targets, skipped
 
 
-def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None,
-                  scene=False, close_gaps=False, project_output=None):
-    if scene and clip_id is not None:
-        raise ValueError("Choose the active scene or explicit clip IDs")
+def desktop_output_paths(output, project_output):
     if output is not None:
         output = output.absolute()
         if output.suffix.lower() != ".mp4" or not output.parent.is_dir() or os.path.lexists(output):
@@ -713,6 +722,14 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         if (project_output.suffix.lower() not in (".catchim", ".json")
                 or not project_output.parent.is_dir() or os.path.lexists(project_output)):
             raise ValueError("Use a new .catchim or .json path in an existing directory")
+    return output, project_output
+
+
+def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=None,
+                  scene=False, close_gaps=False, project_output=None):
+    if scene and clip_id is not None:
+        raise ValueError("Choose the active scene or explicit clip IDs")
+    output, project_output = desktop_output_paths(output, project_output)
     with DesktopClient(address) as client:
         capabilities = client.request({"type": "capabilities"})["result"]
         if output is not None and "export.video" not in capabilities["requests"]:
@@ -726,12 +743,7 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
         if timeline["ticks_per_second"] != TICKS:
             raise ValueError("Unexpected desktop timebase")
-        if output is not None:
-            canvas = timeline["canvas"]
-            width, height = export_size or (canvas["width"] + canvas["width"] % 2,
-                                           canvas["height"] + canvas["height"] % 2)
-            if any(side < 2 or side > 4096 or side % 2 for side in (width, height)):
-                raise ValueError("Choose even export dimensions between 2 and 4096")
+        dimensions = export_dimensions(timeline, export_size) if output is not None else None
 
         targets, skipped = desktop_targets(timeline, fps, clip_id, scene)
         model, state = load_model(checkpoint)
@@ -769,26 +781,39 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         elif client.request({"type": "timeline.inspect"})["revision"] != revision:
             raise ValueError("The desktop timeline changed during inference. Reinspect and retry.")
         result["revision"] = revision
-        outcome = "Edits committed" if revision != observation["revision"] else "Timeline kept"
+        return publish_desktop(client, result, observation["revision"], project_output, output, dimensions)
 
-        if project_output is not None:
-            try:
-                result["project"] = client.request({"type": "project.save", "expected_revision": revision,
-                                                    "path": str(project_output)})
-            except (OSError, ValueError) as error:
-                raise ValueError(f"{outcome} at revision {revision}. Project save failed: {error}") from error
-        if output is not None:
-            try:
-                result["export"] = client.request(
-                    {"type": "export.video", "expected_revision": revision,
-                     "path": str(output), "width": width, "height": height},
-                    timeout=None,
-                )
-            except (OSError, ValueError) as error:
-                if project_output is not None:
-                    outcome = f"Project copy saved to {project_output}"
-                raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
-        return result
+
+def export_dimensions(timeline, export_size=None):
+    canvas = timeline["canvas"]
+    width, height = export_size or (canvas["width"] + canvas["width"] % 2, canvas["height"] + canvas["height"] % 2)
+    if any(side < 2 or side > 4096 or side % 2 for side in (width, height)):
+        raise ValueError("Choose even export dimensions between 2 and 4096")
+    return width, height
+
+
+def publish_desktop(client, result, original_revision, project_output, output, dimensions):
+    revision = result["revision"]
+    outcome = "Edits committed" if revision != original_revision else "Timeline kept"
+
+    if project_output is not None:
+        try:
+            result["project"] = client.request({"type": "project.save", "expected_revision": revision,
+                                                "path": str(project_output)})
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{outcome} at revision {revision}. Project save failed: {error}") from error
+    if output is not None:
+        try:
+            result["export"] = client.request(
+                {"type": "export.video", "expected_revision": revision,
+                 "path": str(output), "width": dimensions[0], "height": dimensions[1]},
+                timeout=None,
+            )
+        except (OSError, ValueError) as error:
+            if project_output is not None:
+                outcome = f"Project copy saved to {project_output}"
+            raise ValueError(f"{outcome} at revision {revision}. Export failed: {error}") from error
+    return result
 
 
 def main():

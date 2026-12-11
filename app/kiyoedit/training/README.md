@@ -53,6 +53,22 @@ Add `--close-gaps` to compact the active scene after those decisions in the same
 
 Add `--save-project /new/path/edit.catchim` to save an editable copy. Use Catchim's Open Project command or launch `Catchim --open-project /new/path/edit.catchim` to reopen it. You can combine saving with `--export`. Both requests use the revision produced by the edit. The project is published first and can be reopened if a later video export fails. It references the existing media files at their original locations.
 
+## Learn scene order
+
+Arrange 2–8 clips on the native main track, then press **Ctrl+Shift+O** while recording. The scene must be continuous from zero, on an unlocked visible video track, with empty secondary tracks and no bookmarks. Use the shortcut again after correcting the sequence. Training uses the latest approved order for a project scene. Use separate source footage and project IDs for each partition.
+
+The sequence policy learns which shot ends and beginnings belong together using frozen DINOv2 appearance, thumbnails and audio spectra. It chooses the highest-scoring order over all shots. It uses neither input filenames nor original source offsets as features. The evaluator shuffles each held-out scene and compares the trained policy with the shuffled input and RGB-only matching. Contiguous source clips measure continuity. Professional editorial ordering needs independent authored timelines and a separate evaluation.
+
+```sh
+python sequence_policy.py train --device vulkan --train /path/to/train.jsonl \
+  --validation /path/to/validation.jsonl --output /new/path/order.pt
+python sequence_policy.py evaluate --checkpoint /new/path/order.pt --test /path/to/test.jsonl
+python sequence_policy.py apply --checkpoint /new/path/order.pt --socket /tmp/catchim-vecp-... \
+  --save-project /new/path/ordered.catchim --export /new/path/ordered.mp4
+```
+
+This task uses the same Python environment, with Transformers and DINOv2 weights installed. Vulkan training also requires wgpu. Native Undo restores the full pre-inference scene order.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

@@ -64,6 +64,27 @@ bool TrainingRecorder::recordKeep() {
     return write(entry);
 }
 
+bool TrainingRecorder::recordOrder() {
+    if (!file_.isOpen()) return false;
+    const auto& project = engine_.project();
+    const auto* scene = project.activeScene();
+    if (!scene || !isOrderableScene(scene->timeline())) return false;
+    auto clips = nlohmann::json::array();
+    const auto rate = project.settings().fps;
+    if (rate.denominator <= 0 || rate.numerator < rate.denominator || rate.numerator > 1'000'000 ||
+        rate.numerator > 240LL * rate.denominator) return false;
+    for (const auto& clip : scene->timeline().mainTrack().clips()) {
+        const auto metadata = sampleMetadata(project, *scene, &clip, library_);
+        if (metadata.is_null() || std::round(clip.duration().toSeconds() * rate.toFps()) < 2) return false;
+        clips.push_back({{"clip", clip.id().str()}, {"path", metadata["path"]},
+                         {"source_in_ticks", clip.trimStart().ticks()}, {"duration_ticks", clip.duration().ticks()}});
+    }
+    return write({{"schema", "kiyoedit.order/1"}, {"operation", "order"},
+                  {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
+                  {"scene", scene->id().str()}, {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
+                  {"clips", std::move(clips)}});
+}
+
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {
     using Operation = editor::CommandHistory::Operation;
     const auto* split = dynamic_cast<const editor::SplitClipCommand*>(&command);
