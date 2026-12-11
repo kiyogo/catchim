@@ -202,13 +202,11 @@ def verify_export(path, frames, dimensions, fps, require_audio):
     return probe
 
 
-def edit_project(executable, source, brief, output_parent, size=None):
-    if not source.is_file() or not output_parent.is_dir():
-        raise ValueError("Choose a saved project and an existing output directory")
-    with tempfile.TemporaryDirectory(prefix="kiyoedit-") as runtime, tempfile.TemporaryDirectory(
-        dir=output_parent, prefix=".kiyoedit-",
-    ) as staging:
-        runtime, staging = Path(runtime), Path(staging)
+def render_project(executable, source, brief, staging, size=None):
+    if not source.is_file():
+        raise ValueError("Choose a saved project")
+    with tempfile.TemporaryDirectory(prefix="kiyoedit-") as runtime:
+        runtime = Path(runtime)
         saved, video = staging / "edited.catchim", staging / "edited.mp4"
         report = {"source": str(source), "stages": {}}
         with desktop(executable, source, runtime / "apply", source.parent) as socket, DesktopClient(socket) as client:
@@ -216,6 +214,7 @@ def edit_project(executable, source, brief, output_parent, size=None):
             if not {"project.save", "export.video"} <= set(caps["requests"]):
                 raise ValueError("Catchim must support project save and native export")
             first, timeline = observe(client)
+            revision = first
             dimensions = export_dimensions(timeline, size)
             report["before"] = timeline
             for name in ("cut", "order", "grade", "transition", "audio"):
@@ -242,13 +241,25 @@ def edit_project(executable, source, brief, output_parent, size=None):
                                       "audio" in brief)
         report["after"] = timeline
         (staging / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        destination = Path(tempfile.mkdtemp(dir=output_parent, prefix="kiyoedit-"))
-        try:
-            staging.replace(destination)
-        except BaseException:
-            destination.rmdir()
-            raise
-        return destination
+        return report
+
+
+
+def publish_output(staging, output_parent, prefix="kiyoedit-"):
+    destination = Path(tempfile.mkdtemp(dir=output_parent, prefix=prefix))
+    try:
+        staging.replace(destination)
+    except BaseException:
+        destination.rmdir()
+        raise
+    return destination
+
+
+def edit_project(executable, source, brief, output_parent, size=None):
+    with tempfile.TemporaryDirectory(dir=output_parent, prefix=".kiyoedit-") as staging:
+        staging = Path(staging)
+        render_project(executable, source, brief, staging, size)
+        return publish_output(staging, output_parent)
 
 
 def main():

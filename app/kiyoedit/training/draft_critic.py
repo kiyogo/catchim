@@ -1,0 +1,304 @@
+"""Learn a pairwise critic from approved native Catchim renders."""
+
+import argparse
+from contextlib import ExitStack
+from dataclasses import dataclass
+from fractions import Fraction
+import math
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+import vision
+from cut_policy import command, input_args, require_disjoint, save_checkpoint
+from draft_review import CHOICES, PREFERENCE, digest, finalize_review, load_review, read_json
+
+CHECKPOINT = "kiyoedit.draft-critic/1"
+REVIEW_FPS = 16
+MAX_WINDOWS = 8
+
+
+@dataclass
+class Preference:
+    path: Path
+    review: dict
+    reviewer: str
+    choice: str
+
+
+def read_preferences(inputs):
+    paths = [path for location in inputs for path in
+             (sorted(location.glob("*.json")) if location.is_dir() else [location])]
+    entries, reviews = [], {}
+    keys = set()
+    for path in paths:
+        item = read_json(path)
+        if (item["schema"] != PREFERENCE or item["choice"] not in (*CHOICES, "tie")
+                or not isinstance(item["reviewer"], str) or not item["reviewer"].strip()):
+            raise ValueError(f"Invalid preference label: {path}")
+        review_path = (path.parent / item["review"]).resolve(strict=True)
+        if digest(review_path) != item["review_sha256"]:
+            raise ValueError(f"The recorded review has changed: {path}")
+        if review_path not in reviews:
+            reviews[review_path] = load_review(review_path)
+        review = reviews[review_path]
+        rights = review["rights"]
+        if not rights or {source["path"] for source in rights} != set(review["assets"]):
+            raise ValueError(f"Training media needs complete rights metadata: {path}")
+        same_video = review["drafts"]["A"]["edited.mp4"] == review["drafts"]["B"]["edited.mp4"]
+        if same_video and item["choice"] != "tie":
+            raise ValueError(f"Decisive label for identical drafts: {path}")
+        key = item["review_sha256"], item["reviewer"]
+        if key in keys:
+            raise ValueError(f"Duplicate reviewer vote: {path}")
+        keys.add(key)
+        entries.append(Preference(review_path, review, item["reviewer"], item["choice"]))
+    if not entries:
+        raise ValueError("No draft preferences found")
+    criteria = {entry.review["criterion"] for entry in entries}
+    if len(criteria) != 1:
+        raise ValueError("Use one evaluation criterion per critic")
+    return entries, criteria.pop()
+
+
+def identity(entries):
+    def stable(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    projects = {stable(item.review["project"]) for item in entries}
+    sources = {stable("origin:" + entry["origin"]) for item in entries for entry in item.review["rights"]}
+    sources.update(value for item in entries for value in item.review["assets"].values())
+    return {"projects": sorted(projects), "sources": sorted(sources)}
+
+
+def video_info(report):
+    streams = report["mp4"]["streams"]
+    video, = (item for item in streams if item["codec_type"] == "video")
+    duration = float(int(video["nb_read_packets"]) / Fraction(video["avg_frame_rate"]))
+    if duration < 2 / REVIEW_FPS:
+        raise ValueError("The draft is too short for rendered comparison")
+    return duration, any(item["codec_type"] == "audio" for item in streams)
+
+
+def sample_centers(reports):
+    duration = max(video_info(report)[0] for report in reports)
+    markers = {duration / 2}
+    for report in reports:
+        ticks = report["after"]["ticks_per_second"]
+        clips = [clip for track in report["after"]["tracks"] for clip in track["clips"]]
+        for clip in clips:
+            if clip["type"] in ("video", "audio"):
+                start = clip["start_ticks"]
+                markers.update((start / ticks, (start + clip["duration_ticks"]) / ticks))
+    interior = sorted(point for point in markers if .25 < point < duration - .25)
+    # Compare the same timeline times, even when an edit changes the length of one draft.
+    if len(interior) > MAX_WINDOWS - 2:
+        interior = [interior[round(i * (len(interior) - 1) / (MAX_WINDOWS - 3))] for i in range(MAX_WINDOWS - 2)]
+    return [.25, *interior, max(.25, duration - .25)]
+
+
+def read_window(path, start, span, audio):
+    decode = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-ss", f"{start:.8f}",
+              *input_args(path, "mov"), "-t", f"{span:.8f}"]
+    raw = command([*decode, "-map", "0:v:0", "-an", "-filter_threads", "1",
+                   "-vf", f"fps={REVIEW_FPS}:start_time=0,scale={vision.SIZE}:{vision.SIZE}:flags=area",
+                   "-threads:v", "1", "-c:v", "rawvideo", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+    raw_audio = command([*decode, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]) if audio else b""
+    if len(raw) < 2 * vision.SIZE * vision.SIZE * 3:
+        raise ValueError(f"Too few decoded frames to compare {path}")
+    frames = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+    frames = frames.reshape(-1, vision.SIZE, vision.SIZE, 3).permute(0, 3, 1, 2)
+    wave = torch.frombuffer(bytearray(raw_audio), dtype=torch.float32) if raw_audio else torch.zeros(1)
+    return frames, wave
+
+
+def window_features(frames, wave):
+    rgb = frames.float() / 255
+    change = (rgb[1:] - rgb[:-1]).abs().mean((1, 2, 3))
+    semantic = vision.context_deltas(frames, stride=4).mean(1)
+    brightness = rgb.mean((1, 2, 3))
+    audio = wave.abs()
+    return torch.stack((
+        change.mean(), change.max(), change.std(unbiased=False),
+        change.max() / (change.mean() + .005), (change < .004).float().mean(),
+        semantic.mean(), semantic.max(), brightness.mean(),
+        (brightness < .025).float().mean(), (rgb > .98).float().mean(),
+        audio.square().mean().clamp_min(1e-9).log10(), audio.max(),
+        (audio < .003).float().mean(), (audio >= .99).float().mean(),
+    ))
+
+
+def describe(path, report, centers):
+    duration, audio = video_info(report)
+    span = min(.875, duration)
+    starts = sorted({max(0., min(duration - span, point - span / 2)) for point in centers})
+    windows = torch.stack([window_features(*read_window(path, start, span, audio)) for start in starts])
+    return torch.cat((windows.mean(0), windows.amax(0), torch.tensor([duration, float(audio)])))
+
+
+def difference(review_path):
+    reports = [read_json(review_path.parent / choice / "report.json") for choice in CHOICES]
+    centers = sample_centers(reports)
+    left, right = (describe(review_path.parent / choice / "edited.mp4", report, centers)
+                   for choice, report in zip(CHOICES, reports, strict=True))
+    return left - right
+
+
+def prepare(entries):
+    rows = {}
+    for item in entries:
+        if item.path not in rows:
+            rows[item.path] = difference(item.path)
+    return torch.stack([rows[item.path] for item in entries])
+
+
+def metrics(scores, entries):
+    preferences = [(float(score), item.choice) for score, item in zip(scores, entries, strict=True)]
+    decisive = [(score, choice) for score, choice in preferences if choice != "tie"]
+    if not decisive:
+        raise ValueError("Evaluation needs at least one decisive preference")
+    correct = sum(score != 0. and ("A" if score > 0. else "B") == choice for score, choice in decisive)
+    return {"votes": len(preferences), "decisive": len(decisive), "correct": correct,
+            "accuracy": correct / len(decisive), "always_a_accuracy": sum(choice == "A" for _, choice in decisive) / len(decisive),
+            "ties": len(preferences) - len(decisive), "undecided": sum(score == 0. for score, _ in decisive)}
+
+
+def fit(train_paths, validation_paths, output, device, epochs, seed):
+    if output.exists() or not output.parent.is_dir() or epochs < 1:
+        raise ValueError("Use a fresh checkpoint path and at least one epoch")
+    train, criterion = read_preferences(train_paths)
+    validation, valid_criterion = read_preferences(validation_paths)
+    if valid_criterion != criterion:
+        raise ValueError("Training and validation criteria differ")
+    first, second = identity(train), identity(validation)
+    require_disjoint(first, second)
+    decisive = [item for item in train if item.choice != "tie"]
+    if len({item.path for item in decisive}) < 2:
+        raise ValueError("Train on at least two distinct reviewed edits")
+    train_rows = prepare(decisive)
+    validation_rows = prepare(validation)
+    # Mirror each vote so the position used to present an edit cannot enter the fit.
+    scale = train_rows.square().mean(0).sqrt().clamp_min(.01)
+    rows = torch.cat((train_rows, -train_rows)) / scale
+    choices = torch.tensor([int(item.choice == "A") for item in decisive])
+    targets = torch.cat((choices, 1 - choices))
+    torch.manual_seed(seed)
+    layer = nn.Linear(rows.size(1), 2)
+    seen_reviewers = sorted({item.reviewer for item in train + validation})
+    with ExitStack() as resources:
+        if device == "vulkan":
+            from vulkan_training import SOFTMAX_SHADER, SoftmaxTraining, hardware_device
+            wgpu, gpu, info = hardware_device()
+            resources.callback(gpu.destroy)
+            shader = gpu.create_shader_module(code=SOFTMAX_SHADER)
+            trainer = SoftmaxTraining(wgpu, gpu, shader, rows, targets.tolist(), layer, rate=.025)
+            resources.callback(trainer.close)
+            hardware = info["device"]
+
+            def step():
+                return trainer.iterate(8)
+        else:
+            optimizer = torch.optim.AdamW(layer.parameters(), lr=.02)
+            hardware = "CPU"
+
+            def step():
+                optimizer.zero_grad()
+                loss = F.cross_entropy(layer(rows), targets)
+                loss.backward()
+                optimizer.step()
+                return float(loss.detach())
+
+        best, score = None, -1
+        for epoch in range(1, epochs + 1):
+            loss = step()
+            weights = (layer.weight[1] - layer.weight[0]).detach().clone()
+            report = metrics(validation_rows / scale @ weights, validation)
+            print(json.dumps({"epoch": epoch, "loss": loss, "validation": report}), flush=True)
+            if report["correct"] > score:
+                score = report["correct"]
+                best = {"schema": CHECKPOINT, "vision": vision.NAME, "criterion": criterion, "weights": weights,
+                        "scale": scale, "device": hardware, "epoch": epoch, "validation": report,
+                        "seen": {key: sorted(set(first[key]) | set(second[key])) for key in first},
+                        "seen_reviewers": seen_reviewers}
+    save_checkpoint(output, best)
+    return {"training_votes": len(train), "training_decisive": len(decisive),
+            "validation": best["validation"], "device": hardware, "epoch": best["epoch"]}
+
+
+def load_critic(path):
+    state = torch.load(path, weights_only=True, map_location="cpu")
+    if state["schema"] != CHECKPOINT or state["vision"] != vision.NAME:
+        raise ValueError("Unsupported Catchim draft critic checkpoint")
+    return state
+
+
+def evaluate(path, inputs):
+    state = load_critic(path)
+    entries, criterion = read_preferences(inputs)
+    if criterion != state["criterion"]:
+        raise ValueError("Evaluation criterion differs from the checkpoint")
+    require_disjoint(state["seen"], identity(entries))
+    rows = prepare(entries)
+    scores = rows / state["scale"] @ state["weights"]
+    return {"criterion": criterion, "learned": metrics(scores, entries),
+            "lower_peak_motion": metrics(-rows[:, 1], entries),
+            "reviewer_overlap": sorted(set(state["seen_reviewers"]) & {item.reviewer for item in entries}),
+            "predictions": [{"project": item.review["project"], "choice": item.choice, "margin": float(score)}
+                            for item, score in zip(entries, scores, strict=True)]}
+
+
+def select(checkpoint, executable, review_path, output, size=None):
+    reviewed = digest(review_path)
+    state, review = load_critic(checkpoint), load_review(review_path)
+    if review["criterion"] != state["criterion"]:
+        raise ValueError("The review criterion differs from the trained checkpoint")
+    score = float(difference(review_path) / state["scale"] @ state["weights"])
+    if not math.isfinite(score) or score == 0.:
+        raise ValueError("The critic did not find a preference between these drafts")
+    return finalize_review(executable, review_path, "A" if score > 0 else "B", output, size,
+                           {"type": "learned", "checkpoint_sha256": digest(checkpoint), "margin": score},
+                           expected_digest=reviewed)
+
+
+def main():
+    torch.set_num_threads(2)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    train = sub.add_parser("train")
+    train.add_argument("--train", required=True, type=Path, action="append")
+    train.add_argument("--validation", required=True, type=Path, action="append")
+    train.add_argument("--output", required=True, type=Path)
+    train.add_argument("--device", choices=("cpu", "vulkan"), default="cpu")
+    train.add_argument("--epochs", type=int, default=14)
+    train.add_argument("--seed", type=int, default=2026)
+    test = sub.add_parser("evaluate")
+    test.add_argument("--checkpoint", required=True, type=Path)
+    test.add_argument("--test", required=True, type=Path, action="append")
+    finish = sub.add_parser("select")
+    finish.add_argument("--checkpoint", required=True, type=Path)
+    finish.add_argument("--catchim", required=True, type=Path)
+    finish.add_argument("--review", required=True, type=Path)
+    finish.add_argument("--output-parent", required=True, type=Path)
+    finish.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
+    args = parser.parse_args()
+    try:
+        if args.command == "train":
+            result = fit(args.train, args.validation, args.output, args.device, args.epochs, args.seed)
+        elif args.command == "evaluate":
+            result = evaluate(args.checkpoint, args.test)
+        else:
+            result = str(select(args.checkpoint.resolve(strict=True), args.catchim.resolve(strict=True),
+                                args.review.resolve(strict=True), args.output_parent.resolve(strict=True),
+                                tuple(args.size) if args.size else None))
+        print(json.dumps(result))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"KiyoEdit draft critic: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

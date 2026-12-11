@@ -164,6 +164,30 @@ Paths in the brief are relative to the brief file. Use clip IDs from VECP `timel
 
 Catchim saves an editable project and exports an MP4, using the project canvas unless you pass `--size WIDTH HEIGHT`. The command checks the reopened timeline and MP4 streams before it outputs a fresh directory with `edited.catchim`, `edited.mp4` and `report.json`. The report includes the model decisions and timeline observations. Failed stages discard the private edits and leave the input project untouched. The output project refers to the original media files.
 
+## Compare rendered drafts
+
+Use `draft_review.py prepare` to render the original and a policy-generated alternative. Pass `--alternative` instead of `--brief` to compare two saved drafts of the same project and active scene. Catchim exports both proxies, reopens each saved project and presents them under randomly assigned A and B labels.
+
+```sh
+python draft_review.py prepare --catchim /path/to/bin/Catchim --project /path/to/source.catchim \
+  --brief /path/to/brief.json --criterion "Smooth visual continuity" --rights /path/to/rights.json \
+  --size 320 180 --output-parent /path/to/reviews
+python draft_review.py label --review /path/to/review.json --choice A \
+  --reviewer editor-1 --output /path/to/train/label.json
+```
+
+Open `A/edited.mp4` and `B/edited.mp4` before labeling. Choose `tie` if both satisfy the criterion equally. The rights file has schema `kiyoedit.draft-rights/1` and a `sources` array. Each entry gives a media `path`, stable original-source `origin` and `license`. Relative paths resolve against the rights file. Training checks project IDs, original-source identifiers and media hashes across splits. Review labels and file hashes stay with the named drafts.
+
+```sh
+python draft_critic.py train --device vulkan --train /path/to/train \
+  --validation /path/to/validation --output /new/path/critic.pt
+python draft_critic.py evaluate --checkpoint /path/to/critic.pt --test /path/to/test
+python draft_critic.py select --checkpoint /path/to/critic.pt --review /path/to/new/review.json \
+  --catchim /path/to/bin/Catchim --output-parent /path/to/results
+```
+
+The critic learns preferences for one criterion from bounded windows of rendered video and audio. A manual selection uses `draft_review.py finalize --choice A`. Both commands re-export the chosen timeline at the project canvas size or an explicit `--size`, preserve the editable project and verify the reopened timeline. Evaluation reports reviewer overlap separately from project and source separation.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.
