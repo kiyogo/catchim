@@ -64,6 +64,7 @@ public:
     bool trimClipEnd(const core::ClipId& clipId, core::TimelineTime newDuration);
     bool splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,
                    std::optional<core::ClipId> rightId = std::nullopt);
+    bool splitManualClip(const core::ClipId& clipId, core::TimelineTime splitTime);
     bool splitAtPlayhead();
     bool splitLeftAtPlayhead();
     bool splitRightAtPlayhead();
@@ -94,6 +95,8 @@ public:
     void notifySelectionChanged();
 
 private:
+    bool splitClipImpl(const core::ClipId& clipId, core::TimelineTime splitTime,
+                       std::optional<core::ClipId> rightId, bool fromEditor);
     std::uint64_t editRevision_{0};
     Project project_;
     CommandHistory history_;

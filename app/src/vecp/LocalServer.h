@@ -10,7 +10,7 @@ namespace catchim::vecp {
 
 class LocalServer {
 public:
-    explicit LocalServer(editor::EditorEngine& engine);
+    LocalServer(editor::EditorEngine& engine, const media::MediaLibrary& library);
 
     bool start();
     QString address() const { return server_.fullServerName(); }

@@ -18,6 +18,12 @@ public:
     bool canUndo() const noexcept { return undoIndex_ > 0; }
     bool canRedo() const noexcept { return undoIndex_ < commands_.size(); }
 
+    enum class Operation { Execute, Undo, Redo };
+    // The observer may inspect the committed command and model. It cannot mutate history.
+    void setCommitObserver(std::function<void(Operation, const EditorCommand&)> observer) {
+        onCommitted_ = std::move(observer);
+    }
+
     void clear();
 
     size_t size() const noexcept { return commands_.size(); }
@@ -34,6 +40,7 @@ private:
     size_t undoIndex_{0};
     std::vector<std::unique_ptr<EditorCommand>> commands_;
     std::function<void()> onChanged_;
+    std::function<void(Operation, const EditorCommand&)> onCommitted_;
 };
 
 } // namespace catchim::editor

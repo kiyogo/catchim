@@ -1134,7 +1134,7 @@ void TimelineTracksWidget::contextMenuEvent(QContextMenuEvent* event) {
             engine_.notifyTimelineChanged();
         }
         else if(chosen==duplicate)engine_.duplicateSelectedClips();
-        else if(chosen==split)engine_.splitClip(id,engine_.playback().currentTime());
+        else if(chosen==split)engine_.splitManualClip(id,engine_.playback().currentTime());
         else if(chosen==rippleDelete) {
             auto batch=std::make_unique<editor::BatchCommand>("Ripple Delete");
             for(const auto& selectedId:rippleTargets)

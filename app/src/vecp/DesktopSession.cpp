@@ -1,6 +1,7 @@
 #include "DesktopSession.h"
 
 #include "editor/EditorEngine.h"
+#include "media/MediaLibrary.h"
 #include <initializer_list>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -44,13 +45,20 @@ std::int64_t offsetTicks(std::uint64_t frames, core::FrameRate rate) {
            ((count % rate.numerator) * scale + rate.numerator / 2) / rate.numerator;
 }
 
-json inspect(const editor::EditorEngine& engine, const editor::Timeline& timeline) {
+json inspect(const editor::EditorEngine& engine, const editor::Timeline& timeline,
+             const media::MediaLibrary& library) {
     const auto& project = engine.project();
     const auto rate = project.settings().fps;
     auto tracks = json::array();
+    auto videoSources = json::object();
     for (const auto* track : timeline.allTracks()) {
         auto clips = json::array();
         for (const auto& clip : track->clips()) {
+            if (clip.type() == editor::ClipType::Video && !videoSources.contains(clip.mediaId().str())) {
+                const auto asset = library.findAsset(clip.mediaId());
+                const auto path = asset ? mediaPath(*asset) : std::string{};
+                videoSources[clip.mediaId().str()] = path.empty() ? json(nullptr) : json(path);
+            }
             clips.push_back({{"id", clip.id().str()}, {"type", editor::clipTypeToString(clip.type())},
                              {"media", clip.mediaId().str()}, {"start_ticks", clip.startTime().ticks()},
                              {"duration_ticks", clip.duration().ticks()}, {"source_in_ticks", clip.trimStart().ticks()}});
@@ -59,10 +67,24 @@ json inspect(const editor::EditorEngine& engine, const editor::Timeline& timelin
     }
     return {{"project", project.metadata().id.str()}, {"scene", project.currentSceneId().str()},
             {"fps", {{"numerator", rate.numerator}, {"denominator", rate.denominator}}},
-            {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)}};
+            {"ticks_per_second", core::TICKS_PER_SECOND}, {"tracks", std::move(tracks)},
+            {"video_sources", std::move(videoSources)}};
 }
 
 } // namespace
+
+std::string mediaPath(const media::MediaAsset& asset) {
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(asset.filePath(), ec);
+    if (ec) return {};
+    const auto path = absolute.generic_u8string();
+    return {path.begin(), path.end()};
+}
+
+bool isPlainVideo(const editor::Clip& clip) {
+    return clip.type() == editor::ClipType::Video && clip.getParam("speed", 1.0) == 1.0 &&
+           !clip.getParam("reversed", false) && clip.animationChannels().empty();
+}
 
 json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     const auto reply = [&](const char* key, json body) {
@@ -99,7 +121,7 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     const auto* timeline = engine_.activeTimeline();
     if (!timeline) return error("no_project", "Open a project first");
     if (type == "timeline.inspect" && fields(request, {"type"})) {
-        return reply("result", inspect(engine_, *timeline));
+        return reply("result", inspect(engine_, *timeline, library_));
     }
     if (type != "actions.apply" || !fields(request, {"type", "expected_revision", "actions"}) ||
         !request["expected_revision"].is_number_unsigned() || !request["actions"].is_array()) {
@@ -126,12 +148,8 @@ json DesktopSession::dispatch(std::string_view line, bool canEdit) {
     const auto* track = timeline->findTrackContainingClip(id);
     if (!track) return actionError("not_found", "The clip is absent from the active scene");
     const auto* clip = track->findClip(id);
-    if (clip->type() != editor::ClipType::Video || timeline->findClip(right)) {
-        return actionError("invalid_action", "Split requires a video clip and an unused right ID");
-    }
-    if (clip->getParam("speed", 1.0) != 1.0 || clip->getParam("reversed", false) ||
-        !clip->animationChannels().empty()) {
-        return actionError("invalid_action", "Desktop VECP split currently requires forward 1x video without keyframes");
+    if (!isPlainVideo(*clip) || timeline->findClip(right)) {
+        return actionError("invalid_action", "Split requires forward 1x video without keyframes and an unused right ID");
     }
     const auto rate = engine_.project().settings().fps;
     if (!validRate(rate)) return error("invalid_timebase", "Project FPS is outside the VECP range");

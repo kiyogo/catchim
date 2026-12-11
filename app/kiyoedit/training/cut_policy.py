@@ -1,0 +1,423 @@
+"""Train and use the first KiyoEdit policy: rank split points in a video clip."""
+
+import argparse
+from dataclasses import dataclass
+from fractions import Fraction
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import uuid
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+TICKS = 120_000
+AUDIO_RATE = 8_000
+SIZE = 24
+BANDS = 12
+MAX_FRAMES = 1200
+MAX_SECONDS = 30
+FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
+CHECKPOINT = "kiyoedit.cut-policy/1"
+
+
+@dataclass(frozen=True)
+class Segment:
+    path: Path
+    fps: Fraction
+    start_ticks: int
+    frames: int
+
+
+@dataclass(frozen=True)
+class Example:
+    segment: Segment
+    project: str
+    cut: int
+
+
+def integer(value):
+    if type(value) is not int:
+        raise ValueError("Expected a JSON integer")
+    return value
+
+
+def fps_ratio(numerator, denominator):
+    numerator, denominator = integer(numerator), integer(denominator)
+    if not 0 < denominator <= numerator <= 1_000_000 or numerator > 240 * denominator:
+        raise ValueError("FPS must be between 1 and 240")
+    return Fraction(numerator, denominator)
+
+
+def nearest(value):
+    return (2 * value.numerator + value.denominator) // (2 * value.denominator)
+
+
+def frames_at(ticks, fps):
+    return nearest(integer(ticks) * fps / TICKS)
+
+
+def read_labels(paths):
+    applied = []
+    for path in paths:
+        records = {}
+        enabled = set()
+        with path.open(encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                    if event["schema"] != "kiyoedit.split/1":
+                        raise ValueError("Unsupported recorder schema")
+                    key = event["event_id"]
+                    if not isinstance(key, str) or not key:
+                        raise ValueError("Invalid event ID")
+                    match event["operation"]:
+                        case "split":
+                            if key in records:
+                                raise ValueError("Duplicate split ID")
+                            rate = event["fps"]
+                            fps = fps_ratio(rate["numerator"], rate["denominator"])
+                            start = integer(event["source_in_ticks"])
+                            duration = integer(event["duration_ticks"])
+                            offset = integer(event["cut_offset_ticks"])
+                            project = event["project"]
+                            if not isinstance(project, str) or not project:
+                                raise ValueError("Invalid project ID")
+                            if not 0 < offset < duration or start < 0:
+                                raise ValueError("Split leaves the recorded clip")
+                            frames = frames_at(duration, fps)
+                            cut = frames_at(offset, fps)
+                            if not 0 < cut < frames:
+                                raise ValueError("Split rounds outside the clip at the recorded frame rate")
+                            media = Path(event["path"])
+                            if not media.is_absolute():
+                                raise ValueError("Expected an absolute media path")
+                            records[key] = Example(Segment(media, fps, start, frames), project, cut)
+                            enabled.add(key)
+                        case "undo" if key in enabled:
+                            enabled.remove(key)
+                        case "redo" if key in records and key not in enabled:
+                            enabled.add(key)
+                        case _:
+                            raise ValueError("Invalid undo, redo or operation")
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError(f"{path}:{line_number}: {error}") from error
+        applied.extend(example for key, example in records.items() if key in enabled)
+    if not applied:
+        raise ValueError("No active recorded splits")
+    return applied
+
+
+def identity(examples, hashes):
+    projects = {hashlib.sha256(example.project.encode()).hexdigest() for example in examples}
+    sources = set()
+    for example in examples:
+        path = example.segment.path.resolve(strict=True)
+        if not path.is_file():
+            raise ValueError(f"Media must be a regular file: {path}")
+        if path not in hashes:
+            with path.open("rb") as stream:
+                hashes[path] = hashlib.file_digest(stream, "sha256").hexdigest()
+        sources.add(hashes[path])
+    return {"projects": sorted(projects), "sources": sorted(sources)}
+
+
+def require_disjoint(first, second):
+    if set(first["projects"]) & set(second["projects"]):
+        raise ValueError("Dataset partitions share a project")
+    if set(first["sources"]) & set(second["sources"]):
+        raise ValueError("Dataset partitions share media bytes")
+
+
+def validate_partitions(train, validation):
+    hashes = {}
+    first, second = identity(train, hashes), identity(validation, hashes)
+    require_disjoint(first, second)
+    return {key: sorted(set(first[key]) | set(second[key])) for key in first}
+
+
+def command(args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=120)
+    if result.returncode:
+        raise ValueError(f"{args[0]} failed: {result.stderr.decode(errors='replace')[:1000].strip()}")
+    return result.stdout
+
+
+def input_args(path):
+    path = path.resolve(strict=True)
+    if not path.is_file():
+        raise ValueError(f"Media must be a regular file: {path}")
+    return ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", f"file:{path}"]
+
+
+def frame_limit(fps):
+    return min(MAX_FRAMES, int(MAX_SECONDS * fps))
+
+
+def decode(segment):
+    if not 2 <= segment.frames <= frame_limit(segment.fps) or segment.start_ticks < 0:
+        raise ValueError("Inference window must contain at least 2 frames and fit the model limit")
+    location = input_args(segment.path)
+    seek = f"{segment.start_ticks / TICKS:.8f}"
+    duration = segment.frames / segment.fps
+    rate = f"{segment.fps.numerator}/{segment.fps.denominator}"
+    ffmpeg = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-filter_threads", "1", "-ss", seek, *location]
+    raw = command([
+        *ffmpeg, "-map", "0:V:0", "-an", "-vf", f"fps={rate}:start_time=0,scale={SIZE}:{SIZE}:flags=area",
+        "-frames:v", str(segment.frames), "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24",
+        "-f", "rawvideo", "pipe:1",
+    ])
+    if len(raw) != segment.frames * SIZE * SIZE * 3:
+        raise ValueError(f"Media ended before the requested video range: {segment.path}")
+    video = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, SIZE, SIZE, 3).permute(0, 3, 1, 2)
+    probe = command(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                     "stream=index", "-of", "csv=p=0", *location])
+    audio = torch.zeros((segment.frames, BANDS))
+    if probe.strip():
+        wave = command([
+            *ffmpeg, "-t", f"{float(duration):.8f}", "-map", "0:a:0", "-vn", "-ac", "1",
+            "-af", f"aresample={AUDIO_RATE}:async=1:first_pts=0", "-f", "f32le", "pipe:1",
+        ])
+        if wave:
+            signal = torch.frombuffer(bytearray(wave), dtype=torch.float32)
+            window = nearest(Fraction(AUDIO_RATE, 1) / segment.fps)
+            starts = torch.arange(segment.frames, dtype=torch.int64) * AUDIO_RATE * segment.fps.denominator
+            starts = (starts + segment.fps.numerator // 2) // segment.fps.numerator
+            last = int(starts[-1]) + window
+            signal = F.pad(signal, (0, max(0, last - signal.numel())))
+            framed = signal[starts[:, None] + torch.arange(window)] * torch.hann_window(window)
+            fft = torch.fft.rfft(framed).abs() / window
+            audio = F.adaptive_avg_pool1d(fft[:, None, :], BANDS).squeeze(1)
+            audio = torch.log1p(audio * 100)
+    return video, audio
+
+
+class CutPolicy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.vision = nn.Sequential(
+            nn.Conv2d(3, 12, 3, padding=1), nn.GELU(), nn.AvgPool2d(3),
+            nn.Conv2d(12, 24, 3, padding=1), nn.GELU(), nn.AdaptiveAvgPool2d(2), nn.Flatten(),
+        )
+        self.audio = nn.Sequential(nn.Linear(BANDS, 16), nn.GELU())
+        self.rank = nn.Sequential(nn.Linear(96 + 16, 32), nn.GELU(), nn.Linear(32, 1))
+
+    def forward(self, frames, audio):
+        vision = self.vision(frames.float() / 255.0)
+        audio = self.audio(audio)
+        delta = torch.cat(((vision[1:] - vision[:-1]).abs(), (audio[1:] - audio[:-1]).abs()), dim=1)
+        return self.rank(delta).squeeze(1)
+
+
+def fit_window(example, rng):
+    segment = example.segment
+    limit = frame_limit(segment.fps)
+    if segment.frames <= limit:
+        return example
+    first = max(0, example.cut - limit + 1)
+    last = min(example.cut - 1, segment.frames - limit)
+    start = int(torch.randint(first, last + 1, (), generator=rng))
+    ticks = nearest(start * TICKS / segment.fps)
+    return Example(Segment(segment.path, segment.fps, segment.start_ticks + ticks, limit), example.project, example.cut - start)
+
+
+def prepare(examples, directory, rng):
+    directory.mkdir()
+    paths = []
+    for index, example in enumerate(examples):
+        example = fit_window(example, rng)
+        video, audio = decode(example.segment)
+        path = directory / f"{index}.pt"
+        torch.save((video, audio, example.cut), path)
+        paths.append(path)
+    return paths
+
+
+@torch.inference_mode()
+def evaluate(model, paths):
+    errors, baselines = [], []
+    model.eval()
+    for path in paths:
+        video, audio, target = torch.load(path, weights_only=True)
+        errors.append(abs(int(model(video, audio).argmax()) + 1 - target))
+        baselines.append(abs(len(video) // 2 - target))
+    return {
+        "clips": len(errors),
+        "mean_error_frames": sum(errors) / len(errors),
+        "within_two_frames": sum(error <= 2 for error in errors) / len(errors),
+        "midpoint_mean_error_frames": sum(baselines) / len(baselines),
+    }
+
+
+def train(train_logs, valid_logs, output, epochs, seed):
+    if output.exists():
+        raise ValueError("Checkpoint path already exists")
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True)
+    generator = torch.Generator().manual_seed(seed)
+    training, validation = read_labels(train_logs), read_labels(valid_logs)
+    seen = validate_partitions(training, validation)
+    model = CutPolicy()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
+    with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp:
+        cache = Path(temp)
+        train_paths = prepare(training, cache / "train", generator)
+        val_paths = prepare(validation, cache / "validation", generator)
+        initial = evaluate(model, val_paths)
+        best = None
+        for epoch in range(epochs):
+            model.train()
+            loss_sum = 0.0
+            for index in torch.randperm(len(train_paths), generator=generator).tolist():
+                video, audio, cut = torch.load(train_paths[index], weights_only=True)
+                optimizer.zero_grad()
+                logits = model(video, audio)
+                loss = F.cross_entropy(logits[None, :], torch.tensor([cut - 1]))
+                loss.backward()
+                optimizer.step()
+                loss_sum += float(loss.detach())
+            metrics = evaluate(model, val_paths)
+            print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(train_paths), **metrics}), flush=True)
+            if best is None or metrics["mean_error_frames"] < best["validation"]["mean_error_frames"]:
+                best = {"schema": CHECKPOINT, "weights": {key: value.clone() for key, value in model.state_dict().items()},
+                        "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
+                        "train_clips": len(train_paths), "seed": seed, "seen": seen}
+    with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".kiyoedit-", delete=False) as file:
+        temp = file.name
+        try:
+            torch.save(best, file)
+            file.close()
+            os.link(temp, output)
+        finally:
+            os.unlink(temp)
+    return {key: value for key, value in best.items() if key not in {"weights", "seen"}}
+
+
+def load_model(checkpoint):
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if state["schema"] != CHECKPOINT:
+        raise ValueError("Unsupported KiyoEdit checkpoint")
+    model = CutPolicy()
+    model.load_state_dict(state["weights"])
+    model.eval()
+    return model, state
+
+
+def test_checkpoint(checkpoint, test_logs):
+    model, state = load_model(checkpoint)
+    test = read_labels(test_logs)
+    require_disjoint(state["seen"], identity(test, {}))
+    with tempfile.TemporaryDirectory(prefix="kiyoedit-test-") as temp:
+        cache = prepare(test, Path(temp) / "test", torch.Generator().manual_seed(state["seed"]))
+        return evaluate(model, cache)
+
+
+@torch.inference_mode()
+def suggest(checkpoint, segment):
+    model, _ = load_model(checkpoint)
+    video, audio = decode(segment)
+    scores = model(video, audio)
+    if not torch.isfinite(scores).all():
+        raise ValueError("Policy generated non-finite scores")
+    return int(scores.argmax()) + 1
+
+
+class DesktopClient:
+    def __init__(self, address):
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.settimeout(10)
+        try:
+            self.socket.connect(address)
+            self.stream = self.socket.makefile("rwb")
+        except BaseException:
+            self.socket.close()
+            raise
+
+    def request(self, body):
+        self.stream.write((json.dumps(envelope(body)) + "\n").encode())
+        self.stream.flush()
+        response = json.loads(self.stream.readline())
+        if response.get("protocol") != "VECP" or response.get("version") != "0.1":
+            raise ValueError("Unexpected VECP response")
+        if "error" in response:
+            raise ValueError(f"{response['error']['code']}: {response['error']['message']}")
+        return response
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stream.close()
+        self.socket.close()
+
+
+def envelope(body):
+    return {"protocol": "VECP", "version": "0.1", "request": body}
+
+
+def split_action(clip, cut):
+    return {"type": "timeline.split", "clip": clip, "at": cut, "right": "kiyo-" + uuid.uuid4().hex}
+
+
+def apply_desktop(checkpoint, address, clip_id):
+    with DesktopClient(address) as client:
+        observation = client.request({"type": "timeline.inspect"})
+        timeline = observation["result"]
+        fps = fps_ratio(timeline["fps"]["numerator"], timeline["fps"]["denominator"])
+        if timeline["ticks_per_second"] != TICKS:
+            raise ValueError("Unexpected desktop timebase")
+        clip = next((c for track in timeline["tracks"] for c in track["clips"] if c["id"] == clip_id), None)
+        if clip is None or clip["type"] != "video":
+            raise ValueError("Select a video clip in the active scene")
+        media = timeline["video_sources"].get(clip["media"])
+        if media is None:
+            raise ValueError("The selected clip's source file is unavailable")
+        start, duration = clip["source_in_ticks"], clip["duration_ticks"]
+        # The core validates strict interior again after checking the observed revision.
+        segment = Segment(Path(media), fps, start, frames_at(duration, fps))
+        at = suggest(checkpoint, segment)
+        action = split_action(clip_id, at)
+        response = client.request({"type": "actions.apply", "expected_revision": observation["revision"],
+                                   "actions": [action]})
+        return {"action": action, "response": response}
+
+
+def main():
+    torch.set_num_threads(2)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    train_args = commands.add_parser("train")
+    train_args.add_argument("--train", action="append", type=Path, required=True)
+    train_args.add_argument("--validation", action="append", type=Path, required=True)
+    train_args.add_argument("--output", type=Path, required=True)
+    train_args.add_argument("--epochs", type=int, default=8)
+    train_args.add_argument("--seed", type=int, default=2026)
+    evaluate_args = commands.add_parser("evaluate")
+    evaluate_args.add_argument("--checkpoint", type=Path, required=True)
+    evaluate_args.add_argument("--test", action="append", type=Path, required=True)
+    apply = commands.add_parser("apply", help="Apply one inferred split to the native editor on Unix")
+    apply.add_argument("--checkpoint", type=Path, required=True)
+    apply.add_argument("--socket", required=True)
+    apply.add_argument("--clip", required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "train":
+            if args.epochs < 1:
+                raise ValueError("--epochs must be positive")
+            result = train(args.train, args.validation, args.output, args.epochs, args.seed)
+        elif args.command == "evaluate":
+            result = test_checkpoint(args.checkpoint, args.test)
+        else:
+            result = apply_desktop(args.checkpoint, args.socket, args.clip)
+        print(json.dumps(result))
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"KiyoEdit: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

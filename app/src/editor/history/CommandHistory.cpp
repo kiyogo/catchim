@@ -21,6 +21,8 @@ bool CommandHistory::execute(std::unique_ptr<EditorCommand> command) {
 
     commands_.push_back(std::move(command));
 
+    if (onCommitted_) onCommitted_(Operation::Execute, *commands_.back());
+
     // Cap history
     if (commands_.size() > maxHistory_) {
         commands_.erase(commands_.begin());
@@ -35,19 +37,23 @@ bool CommandHistory::execute(std::unique_ptr<EditorCommand> command) {
 bool CommandHistory::undo() {
     if (!canUndo()) return false;
 
-    undoIndex_--;
-    bool ok = commands_[undoIndex_]->undo();
+    auto& command = *commands_[undoIndex_ - 1];
+    if (!command.undo()) return false;
+    --undoIndex_;
+    if (onCommitted_) onCommitted_(Operation::Undo, command);
     notifyChanged();
-    return ok;
+    return true;
 }
 
 bool CommandHistory::redo() {
     if (!canRedo()) return false;
 
-    bool ok = commands_[undoIndex_]->execute();
-    undoIndex_++;
+    auto& command = *commands_[undoIndex_];
+    if (!command.execute()) return false;
+    ++undoIndex_;
+    if (onCommitted_) onCommitted_(Operation::Redo, command);
     notifyChanged();
-    return ok;
+    return true;
 }
 
 void CommandHistory::clear() {

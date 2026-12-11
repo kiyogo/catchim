@@ -6,6 +6,7 @@
 #include "ui/theme/Metrics.h"
 #include "ui/timeline/TimelineTracksWidget.h"
 #include "vecp/LocalServer.h"
+#include "vecp/TrainingRecorder.h"
 
 #include <QApplication>
 #include <QDialog>
@@ -28,10 +29,10 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-bool waitFor(auto condition) {
+bool waitFor(auto condition, int timeoutMs = 3000) {
     QElapsedTimer timer;
     timer.start();
-    while (!condition() && timer.elapsed() < 3000) {
+    while (!condition() && timer.elapsed() < timeoutMs) {
         QApplication::processEvents();
         QThread::msleep(1);
     }
@@ -102,7 +103,13 @@ void run() {
     clip.setSourceDuration(TimelineTime::fromSeconds(2.002));
     require(engine.addClip(timeline->mainTrack().id(), std::move(clip)), "native clip placement failed");
 
-    vecp::LocalServer server(engine);
+    vecp::TrainingRecorder recorder(engine, library);
+    const auto recording = temp.filePath("edits.jsonl");
+    require(recorder.start(recording), "training recorder could not open a new file");
+    vecp::TrainingRecorder otherRecorder(engine, library);
+    require(!otherRecorder.start(recording), "training recorder overwrote an existing file");
+
+    vecp::LocalServer server(engine, library);
     require(server.start(), "local VECP start failed");
     Client client(server.address());
     auto sendSplit = [&](std::uint64_t revision, std::uint64_t at, std::string target = "vecp-right") {
@@ -175,6 +182,69 @@ void run() {
             pieces[1].trimStart() == sourceIn + offset, "native Split and VECP split differ");
     require(sendSplit(beforeManual.at("revision").get<std::uint64_t>(), 1)["error"]["code"] == "revision_conflict",
             "manual Split did not invalidate the revision");
+
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(engine.redo(), "could not redo the manual sample");
+    QFile captured(recording);
+    require(captured.open(QIODevice::ReadOnly), "cannot read the training recording");
+    const auto label = json::parse(captured.readLine().toStdString());
+    const auto undo = json::parse(captured.readLine().toStdString());
+    const auto redo = json::parse(captured.readLine().toStdString());
+    require(captured.atEnd() && label["schema"] == "kiyoedit.split/1" && label["operation"] == "split" &&
+            label["path"] == videoPath.toStdString() && label["source_in_ticks"] == sourceIn.ticks() &&
+            label["duration_ticks"] == duration.ticks() && label["cut_offset_ticks"] == offset.ticks() &&
+            undo["event_id"] == label["event_id"] && undo["operation"] == "undo" &&
+            redo["event_id"] == label["event_id"] && redo["operation"] == "redo",
+            "training journal does not reflect the manual split and its history");
+}
+void runModel(const QString& python, const QString& policy, const QString& evaluation) {
+    QFile evaluationFile(evaluation);
+    require(evaluationFile.open(QIODevice::ReadOnly), "cannot read the model evaluation");
+    const auto sample = json::parse(evaluationFile.readAll().toStdString());
+    const auto& heldOut = sample.at("predictions").at(0);
+    const auto path = heldOut.at("video").get<std::string>();
+    auto asset = media::MediaProbe::probe(path);
+    require(asset.ok() && asset.value()->hasVideo(), "could not import the held-out media");
+    media::MediaLibrary library;
+    library.addAsset(asset.value());
+    editor::EditorEngine engine;
+    render::RenderEngine renderer(320, 180);
+    ui::MainWindow window(engine, library, renderer);
+    window.resize(1280, 840);
+    window.show();
+    QApplication::processEvents();
+
+    const auto fps = sample.at("fps").get<int>();
+    engine.project().settings().fps = {fps, 1};
+    const auto duration = TimelineTime::fromTicks(sample.at("frames").get<int>() * core::TICKS_PER_SECOND / fps);
+    const auto expected = TimelineTime::fromTicks(heldOut.at("prediction_frame").get<int>() * core::TICKS_PER_SECOND / fps);
+    auto* timeline = engine.activeTimeline();
+    const core::ClipId id("held-out");
+    editor::Clip clip(id, editor::ClipType::Video, "Held-out footage", TimelineTime::zero(), duration);
+    clip.setMediaId(asset.value()->id());
+    clip.setSourceDuration(asset.value()->duration());
+    require(engine.addClip(timeline->mainTrack().id(), std::move(clip)), "could not add the held-out clip");
+
+    vecp::LocalServer server(engine, library);
+    require(server.start(), "could not start the model's desktop socket");
+    QProcess process;
+    process.start(python, {policy, "apply", "--checkpoint", QString::fromStdString(sample.at("checkpoint").get<std::string>()),
+                           "--socket", server.address(), "--clip", QString::fromStdString(id.str())});
+    require(process.waitForStarted(), "could not start the policy CLI");
+    require(waitFor([&] { return process.state() == QProcess::NotRunning; }, 30000), "policy CLI timed out");
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        throw std::runtime_error(process.readAllStandardError().toStdString());
+    }
+    const auto result = json::parse(process.readAllStandardOutput().toStdString());
+    const auto right = core::ClipId(result.at("action").at("right").get<std::string>());
+    const auto* rightClip = timeline->findClip(right);
+    require(rightClip && rightClip->startTime() == expected && timeline->findClip(id)->duration() == expected,
+            "model split did not reach the native timeline");
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(!timeline->findClip(right) && timeline->findClip(id)->duration() == duration,
+            "native Undo did not revert the model split");
+    std::cout << "Trained model split held-out media through the Qt socket at frame "
+              << heldOut.at("prediction_frame") << '\n';
 }
 } // namespace
 
@@ -182,6 +252,8 @@ int main(int argc, char* argv[]) {
     QApplication application(argc, argv);
     try {
         run();
+        if (argc == 4) runModel(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]),
+                                QString::fromLocal8Bit(argv[3]));
         std::cout << "VECP local socket, native timeline, Split and Undo verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -6,7 +6,8 @@
 
 namespace catchim::vecp {
 
-LocalServer::LocalServer(editor::EditorEngine& engine) : session_(engine) {
+LocalServer::LocalServer(editor::EditorEngine& engine, const media::MediaLibrary& library)
+    : session_(engine, library) {
     server_.setSocketOptions(QLocalServer::UserAccessOption);
     QObject::connect(&server_, &QLocalServer::newConnection, &server_, [this] { acceptClients(); });
 }

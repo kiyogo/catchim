@@ -119,11 +119,13 @@ bool TrimClipCommand::undo() {
 
 // --- SplitClipCommand ---
 SplitClipCommand::SplitClipCommand(Timeline& timeline, core::ClipId clipId,
-                                   core::TimelineTime splitTime, std::optional<core::ClipId> rightId)
+                                   core::TimelineTime splitTime, std::optional<core::ClipId> rightId,
+                                   bool fromEditor)
     : timeline_(timeline)
     , clipId_(std::move(clipId))
     , splitTime_(splitTime)
     , rightId_(std::move(rightId))
+    , fromEditor_(fromEditor)
 {
 }
 

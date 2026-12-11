@@ -2,7 +2,7 @@
 
 KiyoEdit Core is the Rust protocol and timeline runtime for the native desktop editor. Its headless `kiyoedit` executable accepts VECP 0.1 over stdin and returns observations, action acknowledgements and structured errors on stdout. The command caller supplies editing decisions. See the [VECP 0.1 specification](protocols/vecp/v0.1/spec.md) for action semantics and conformance rules.
 
-The headless runtime has its own project state and render path. The native Qt adapter below controls the open desktop project through the editor’s own timeline and history. Capture of human edits, vision, inference and model training are later milestones.
+The headless runtime has its own project state and render path. The native Qt adapter below controls the open desktop project through the editor’s own timeline and history. The desktop can record split examples for the [first learned split policy](training/README.md).
 
 ## Build and test
 
@@ -51,6 +51,6 @@ Send `capabilities` and `timeline.inspect` to get the supported subset, project 
 {"protocol":"VECP","version":"0.1","request":{"type":"actions.apply","expected_revision":3,"actions":[{"type":"timeline.split","clip":"existing-clip-id","at":45,"right":"split-right"}]}}
 ```
 
-The editor paints the split through its usual timeline callbacks. Use the app's Undo shortcut to restore the original clip. Undo, redo, scene changes and UI edits invalidate earlier desktop revisions. Reinspect after reconnecting. Capability negotiation and the request envelope are shared with the headless runtime. The desktop adapter supports one Split per batch and exposes native tracks and clip timing in 120,000 ticks per second. It currently accepts forward, 1× video without keyframes. Desktop trim, capture of human edits, and headless recording replay into Qt remain separate milestones.
+The editor paints the split through its usual timeline callbacks. Use the app's Undo shortcut to restore the original clip. Undo, redo, scene changes and UI edits invalidate earlier desktop revisions. Reinspect after reconnecting. Capability negotiation and the request envelope are shared with the headless runtime. The desktop adapter supports one Split per batch and exposes native tracks and clip timing in 120,000 ticks per second. It currently accepts forward, 1× video without keyframes. Desktop trim and headless recording replay into Qt remain separate milestones.
 
 To exercise the socket with a generated MP4, widget selection, the actual Undo shortcut and manual Split, run `ctest --test-dir <native-build-dir> -R '^CatchimVecpDesktop$' --output-on-failure` after building the `catchim_vecp_regression` target in a native Qt build. FFmpeg must be on PATH.

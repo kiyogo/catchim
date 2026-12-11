@@ -82,16 +82,24 @@ private:
 class SplitClipCommand : public EditorCommand {
 public:
     SplitClipCommand(Timeline& timeline, core::ClipId clipId, core::TimelineTime splitTime,
-                     std::optional<core::ClipId> rightId = std::nullopt);
+                     std::optional<core::ClipId> rightId = std::nullopt, bool fromEditor = false);
     bool execute() override;
     bool undo() override;
     std::string name() const override { return "Split Clip"; }
+
+    const Timeline& timeline() const noexcept { return timeline_; }
+    const core::ClipId& leftId() const noexcept { return clipId_; }
+    const std::optional<core::ClipId>& rightId() const noexcept { return rightId_; }
+    core::TimelineTime position() const noexcept { return splitTime_; }
+    core::TimelineTime originalDuration() const noexcept { return prevDuration_; }
+    bool fromEditor() const noexcept { return fromEditor_; }
 
 private:
     Timeline& timeline_;
     core::ClipId clipId_;
     core::TimelineTime splitTime_;
     std::optional<core::ClipId> rightId_;
+    bool fromEditor_;
     core::TimelineTime prevDuration_;
 };
 

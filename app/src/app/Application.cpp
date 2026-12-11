@@ -11,6 +11,7 @@
 #include <QApplication>
 #if !defined(__EMSCRIPTEN__)
 #include "vecp/LocalServer.h"
+#include "vecp/TrainingRecorder.h"
 #endif
 #include "ui/MainWindow.h"
 #include "ui/theme/Theme.h"
@@ -65,6 +66,7 @@ void Application::shutdownSubsystems() {
 
 int Application::run() {
     bool enableVecp = false;
+    const char* recordingPath = nullptr;
     for (int i = 1; i < argc_; ++i) {
         std::string_view arg = argv_[i];
         if (arg == "--help" || arg == "-h") {
@@ -73,6 +75,7 @@ int Application::run() {
                       << "Options:\n"
                       << "  --help, -h                         Show this help message\n"
                       << "  --vecp                             Enable a local VECP socket in the native Qt editor\n"
+                      << "  --vecp-record <file.jsonl>        Record native Split/Undo/Redo to a new local file\n"
                       << "  --version, -v                      Display engine & project schema version\n"
                       << "  --diagnose <project.json>          Run diagnostics on project file\n"
                       << "  --render-frame <proj> <time> <out> Render still frame at timestamp to BMP\n"
@@ -81,6 +84,13 @@ int Application::run() {
         }
         if (arg == "--vecp") {
             enableVecp = true;
+        }
+        if (arg == "--vecp-record") {
+            if (recordingPath || i + 1 >= argc_ || std::string_view(argv_[i + 1]).starts_with("--")) {
+                std::cerr << "--vecp-record requires one new output path\n";
+                return 1;
+            }
+            recordingPath = argv_[++i];
         }
         if (arg == "--version" || arg == "-v") {
             std::cout << "Catchim Video Editor v0.1.0\n"
@@ -129,8 +139,8 @@ int Application::run() {
     }
 
 #if !defined(HAVE_QT6) || defined(__EMSCRIPTEN__)
-    if (enableVecp) {
-        std::cerr << "--vecp requires the native Qt editor\n";
+    if (enableVecp || recordingPath) {
+        std::cerr << "--vecp and --vecp-record require the native Qt editor\n";
         return 1;
     }
 #endif
@@ -156,7 +166,7 @@ int Application::run() {
     }
 
 #if defined(HAVE_QT6_WEBENGINE)
-    if (useWebEngine && !enableVecp) {
+    if (useWebEngine && !enableVecp && !recordingPath) {
         LOG_INFO("Launching Catchim Desktop with Qt WebEngine Host...");
         window::WebMainWindow webWindow;
         webWindow.resize(config_.windowWidth, config_.windowHeight);
@@ -172,9 +182,17 @@ int Application::run() {
     ui::MainWindow mainWindow(*editorEngine_, *mediaLibrary_, *renderEngine_);
     mainWindow.resize(config_.windowWidth, config_.windowHeight);
 #if !defined(__EMSCRIPTEN__)
+    std::optional<vecp::TrainingRecorder> recorder;
+    if (recordingPath) {
+        auto& active = recorder.emplace(*editorEngine_, *mediaLibrary_);
+        if (!active.start(QString::fromLocal8Bit(recordingPath))) {
+            std::cerr << "VECP recorder: " << active.errorString().toStdString() << '\n';
+            return 1;
+        }
+    }
     std::optional<vecp::LocalServer> vecpServer;
     if (enableVecp) {
-        auto& server = vecpServer.emplace(*editorEngine_);
+        auto& server = vecpServer.emplace(*editorEngine_, *mediaLibrary_);
         if (!server.start()) {
             std::cerr << "VECP socket: " << server.errorString().toStdString() << '\n';
             return 1;

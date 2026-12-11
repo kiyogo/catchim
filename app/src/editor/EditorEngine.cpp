@@ -199,10 +199,19 @@ bool EditorEngine::trimClipEnd(const core::ClipId& clipId, core::TimelineTime ne
 
 bool EditorEngine::splitClip(const core::ClipId& clipId, core::TimelineTime splitTime,
                              std::optional<core::ClipId> rightId) {
+    return splitClipImpl(clipId, splitTime, std::move(rightId), false);
+}
+
+bool EditorEngine::splitManualClip(const core::ClipId& clipId, core::TimelineTime splitTime) {
+    return splitClipImpl(clipId, splitTime, std::nullopt, true);
+}
+
+bool EditorEngine::splitClipImpl(const core::ClipId& clipId, core::TimelineTime splitTime,
+                                 std::optional<core::ClipId> rightId, bool fromEditor) {
     Timeline* tl = activeTimeline();
     if (!tl) return false;
 
-    auto cmd = std::make_unique<SplitClipCommand>(*tl, clipId, splitTime, std::move(rightId));
+    auto cmd = std::make_unique<SplitClipCommand>(*tl, clipId, splitTime, std::move(rightId), fromEditor);
     if (history_.execute(std::move(cmd))) {
         project_.setDirty(true);
         return true;
@@ -221,7 +230,7 @@ bool EditorEngine::splitAtPlayhead() {
         for (const auto& cid : selectedClipIds_) {
             const Clip* c = tl->findClip(cid);
             if (c && curTime > c->startTime() && curTime < c->endTime()) {
-                if (splitClip(cid, curTime)) anySplit = true;
+                if (splitManualClip(cid, curTime)) anySplit = true;
             }
         }
     } else {
@@ -229,7 +238,7 @@ bool EditorEngine::splitAtPlayhead() {
         for (auto* track : tl->allTracks()) {
             for (const auto& c : track->clips()) {
                 if (curTime > c.startTime() && curTime < c.endTime()) {
-                    if (splitClip(c.id(), curTime)) {
+                    if (splitManualClip(c.id(), curTime)) {
                         anySplit = true;
                         break;
                     }
