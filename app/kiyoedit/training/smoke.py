@@ -78,6 +78,17 @@ def export_with_policy(binary, movie, cut, output):
     return action
 
 
+def verify_long_clip(checkpoint, output):
+    movie = output / "long-clip.mp4"
+    command(["ffmpeg", "-v", "error", "-nostdin",
+             "-f", "lavfi", "-i", "color=0x7053b2:s=96x64:r=24:d=31.25",
+             "-f", "lavfi", "-i", "color=0xd6643d:s=96x64:r=24:d=2.75",
+             "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "libx264", str(movie)])
+    prediction = suggest(checkpoint, Segment(movie, Fraction(24), 0, 816))
+    assert abs(prediction - 750) <= 2, prediction
+    return {"duration_seconds": 34, "reference_frame": 750, "prediction_frame": prediction}
+
+
 def main():
     torch.set_num_threads(2)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -104,7 +115,8 @@ def main():
     action = export_with_policy(args.vecp.resolve(strict=True), test[0][0], predictions[0]["prediction_frame"],
                                 output / "output.mp4")
     report = {"checkpoint": str(checkpoint), "fps": FPS, "frames": FRAMES, **summary, "test": held_out,
-              "predictions": predictions, "executed_action": action}
+              "predictions": predictions, "executed_action": action,
+              "long_clip_test": verify_long_clip(checkpoint, output)}
     (output / "evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
 

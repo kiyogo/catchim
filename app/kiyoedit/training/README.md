@@ -2,7 +2,7 @@
 
 KiyoEdit's first learned policy ranks the frame boundaries inside one video clip. A spatial convolutional encoder learns visual features from frames. A separate audio encoder processes frequency bands from the same time intervals. The scorer learns from recorded Split commands with supervised cross-entropy. Training initializes its weights locally, selects a checkpoint on validation clips, and evaluates on a third dataset. Inference emits a typed VECP `timeline.split` action.
 
-The model currently has one action, one forward 1× video clip, and no abstain decision. It scores up to 30 seconds and 1,200 frames per window. Training crops longer clips to a window containing the labeled point. Desktop inference requires that the selected clip fits the window. Use these limits when measuring accuracy. The prototype measures cut placement under a one-cut task.
+The model currently has one action, one forward 1× video clip, and no abstain decision. It scores up to 30 seconds and 1,200 frames per window. Training crops longer clips to a window containing the labeled point. Inference and held-out evaluation scan overlapping windows and keep the best score for the entire clip. The prototype measures cut placement under a one-cut task. Decode and model latency still grow with clip length.
 
 ## Record the first dataset
 
@@ -28,7 +28,7 @@ uv pip install --python ~/.venvs/kiyoedit/bin/python 'torch==2.7.1+cpu' --index-
   --checkpoint /path/to/cut-policy.pt --test /path/to/test.jsonl
 ```
 
-Repeat a dataset flag to load multiple sessions. The trainer rejects projects or identical source bytes shared across datasets. Separating copies of the same footage that were re-encoded is the dataset owner's responsibility. The validation loss and frame error describe the selected window and the recorded cut. The evaluator reports mean absolute error, fraction of predictions within two frames, and baselines for the midpoint and for adjacent RGB frame differences.
+Repeat a dataset flag to load multiple sessions. The trainer rejects projects or identical source bytes shared across datasets. Separating copies of the same footage that were re-encoded is the dataset owner's responsibility. Validation frame error describes the selected window and recorded cut. Held-out evaluation ranks the entire clip. The evaluator reports mean absolute error, fraction of predictions within two frames, and baselines for the midpoint and for adjacent RGB frame differences.
 
 Launch `Catchim --vecp`, get the clip's ID from VECP `timeline.inspect`, and use the socket announced by the app.
 
@@ -53,7 +53,7 @@ The model loads the pinned Apache-2.0 checkpoint from Hugging Face on first use 
 
 ## Reproduce the tests
 
-Run `python smoke.py --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. Add `--vision dinov2` to test the pretrained path. The smoke test generates and encodes 18 training clips, 6 validation clips, and 6 held-out clips with deterministic, varied boundaries, trains real weights, scores the held-out set, and exports an MP4 from a predicted VECP split. These generated clips test the software path. Use human edits on independent footage to measure editorial quality.
+Run `python smoke.py --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. Add `--vision dinov2` to test the pretrained path. The smoke test generates and encodes 18 training clips, 6 validation clips, and 6 held-out clips with deterministic, varied boundaries, trains real weights, scores the held-out set, exports an MP4 from a predicted VECP split, and tests a 34-second clip with a cut beyond the first decoding window. These generated clips test the software path. Use human edits on independent footage to measure editorial quality.
 
 After building the native Qt regression target, the same checkpoint can drive a real offscreen Qt timeline. Pass the Python interpreter, policy script and the smoke report to the regression executable.
 

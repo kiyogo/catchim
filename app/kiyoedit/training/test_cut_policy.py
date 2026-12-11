@@ -1,9 +1,10 @@
 import json
 from pathlib import Path
+from fractions import Fraction
 import tempfile
 import unittest
 
-from cut_policy import frames_at, fps_ratio, read_labels, validate_partitions
+from cut_policy import Segment, frames_at, fps_ratio, read_labels, validate_partitions, windows
 from vision import boundary_pairs
 
 
@@ -60,6 +61,22 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(sampled.tolist(), [0, 3, 5])
         self.assertEqual(sampled[left].tolist(), [0, 0, 0, 3, 3])
         self.assertEqual(sampled[right].tolist(), [3, 3, 3, 5, 5])
+
+
+class WindowTests(unittest.TestCase):
+    def test_multiscale_windows_cover_each_candidate_once_at_fractional_fps(self):
+        fps = Fraction(30000, 1001)
+        start = 20020
+        segment = Segment(Path("source.mp4"), fps, start, 2901)
+        covered = []
+        for window, first, keep in windows(segment):
+            self.assertEqual(keep.step, None)
+            self.assertEqual(window.start_ticks, start + ((first - keep.start - 1) * 4004))
+            self.assertLessEqual(window.frames, 30 * fps)
+            self.assertGreaterEqual(keep.start, 0)
+            self.assertLessEqual(keep.stop, window.frames - 1)
+            covered.extend(range(first, first + keep.stop - keep.start))
+        self.assertEqual(covered, list(range(1, segment.frames)))
 
 
 if __name__ == "__main__":

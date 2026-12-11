@@ -250,24 +250,39 @@ def prepare(examples, directory, rng, semantic=False):
     return paths
 
 
-@torch.inference_mode()
-def evaluate(model, paths):
-    errors, baselines, pixel_baselines = [], [], []
-    model.eval()
-    for path in paths:
-        features, target = torch.load(path, weights_only=True)
-        errors.append(abs(int(model(*features).argmax()) + 1 - target))
-        baselines.append(abs(len(features[0]) // 2 - target))
-        rgb = features[0].float()
-        pixel_cut = int((rgb[1:] - rgb[:-1]).abs().mean(dim=(1, 2, 3)).argmax()) + 1
-        pixel_baselines.append(abs(pixel_cut - target))
+def boundary_scores(model, features):
+    scores = model(*features)
+    if not torch.isfinite(scores).all():
+        raise ValueError("Policy generated non-finite scores")
+    rgb = features[0].float()
+    pixel_scores = (rgb[1:] - rgb[:-1]).abs().mean(dim=(1, 2, 3))
+    return scores, pixel_scores
+
+
+def measure(comparisons):
+    errors, midpoints, pixels = zip(*comparisons)
     return {
         "clips": len(errors),
         "mean_error_frames": sum(errors) / len(errors),
         "within_two_frames": sum(error <= 2 for error in errors) / len(errors),
-        "midpoint_mean_error_frames": sum(baselines) / len(baselines),
-        "pixel_delta_mean_error_frames": sum(pixel_baselines) / len(pixel_baselines),
+        "midpoint_mean_error_frames": sum(midpoints) / len(midpoints),
+        "pixel_delta_mean_error_frames": sum(pixels) / len(pixels),
     }
+
+
+@torch.inference_mode()
+def evaluate(model, paths):
+    comparisons = []
+    model.eval()
+    for path in paths:
+        features, target = torch.load(path, weights_only=True)
+        scores, pixels = boundary_scores(model, features)
+        comparisons.append((
+            abs(int(scores.argmax()) + 1 - target),
+            abs(len(features[0]) // 2 - target),
+            abs(int(pixels.argmax()) + 1 - target),
+        ))
+    return measure(comparisons)
 
 
 def train(train_logs, valid_logs, output, epochs, seed, semantic=False):
@@ -328,23 +343,62 @@ def load_model(checkpoint):
     return model, state
 
 
+def windows(segment):
+    if segment.frames < 2 or segment.start_ticks < 0:
+        raise ValueError("Clip must contain at least 2 frames at a nonnegative source offset")
+    limit = frame_limit(segment.fps)
+    context = min(limit // 4, nearest(segment.fps))
+    start, first_boundary = 0, 1
+    while True:
+        end = min(start + limit, segment.frames)
+        final = end == segment.frames
+        after_boundary = end if final else end - context
+        seek = segment.start_ticks + nearest(start * TICKS / segment.fps)
+        yield (
+            Segment(segment.path, segment.fps, seek, end - start),
+            first_boundary,
+            slice(first_boundary - start - 1, after_boundary - start - 1),
+        )
+        if final:
+            break
+        first_boundary = after_boundary
+        start = end - 2 * context
+
+
+@torch.inference_mode()
+def rank_segment(model, segment):
+    best_score, pixel_score = float("-inf"), float("-inf")
+    best_frame, pixel_frame = None, None
+    for window, first, keep in windows(segment):
+        scores, pixels = boundary_scores(model, decode(window, model.semantic))
+        value, index = scores[keep].max(dim=0)
+        if float(value) > best_score:
+            best_score, best_frame = float(value), first + int(index)
+        value, index = pixels[keep].max(dim=0)
+        if float(value) > pixel_score:
+            pixel_score, pixel_frame = float(value), first + int(index)
+    return best_frame, pixel_frame
+
+
 def test_checkpoint(checkpoint, test_logs):
     model, state = load_model(checkpoint)
     test = read_labels(test_logs)
     require_disjoint(state["seen"], identity(test, {}))
-    with tempfile.TemporaryDirectory(prefix="kiyoedit-test-") as temp:
-        cache = prepare(test, Path(temp) / "test", torch.Generator().manual_seed(state["seed"]), model.semantic)
-        return evaluate(model, cache)
+    comparisons = []
+    for example in test:
+        best, pixel = rank_segment(model, example.segment)
+        comparisons.append((
+            abs(best - example.cut),
+            abs(example.segment.frames // 2 - example.cut),
+            abs(pixel - example.cut),
+        ))
+    return measure(comparisons)
 
 
-@torch.inference_mode()
 def suggest(checkpoint, segment):
     model, _ = load_model(checkpoint)
-    features = decode(segment, model.semantic)
-    scores = model(*features)
-    if not torch.isfinite(scores).all():
-        raise ValueError("Policy generated non-finite scores")
-    return int(scores.argmax()) + 1
+    cut, _ = rank_segment(model, segment)
+    return cut
 
 
 class DesktopClient:
