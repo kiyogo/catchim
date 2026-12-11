@@ -79,6 +79,20 @@ KIYOEDIT_TEST_VULKAN=1 ~/.venvs/kiyoedit/bin/python -m unittest -v test_vulkan_t
 
 Each pair supplies a continuous Keep clip, a Split clip assembled from two shots, and Trim examples with added held frames and silence at an edge. The labels describe these generated edit tasks. The catalog and per-example lineage accompany the local dataset. Preserve source credit and license details when distributing a derived video.
 
+## Evaluate cuts in released films
+
+The open-film reference set contains 68 reviewed three-second windows from Big Buck Bunny, Sintel, and Tears of Steel. It pairs 34 hard cuts with 34 continuous shots. Each film is credited in the manifest. The manifest pins the reviewed 24 fps MP4 copies by SHA-256 and records markers in absolute frame numbers. Supply the matching normalized files in the media directory. [Open-film manifest](benchmarks/open-films.json)
+
+Candidate cuts were sampled across each film using FFmpeg's scene score, then reviewed beside the frames immediately before and after the marker. Continuous-shot windows were reviewed at seven positions. The selection excludes ambiguous transitions, titles, and credits. Candidate sampling favors visible shot changes. These windows measure recognition and localization of existing cuts in released footage. Editorial decisions on raw footage and sequence pacing require paired source material and edit references.
+
+```sh
+~/.venvs/kiyoedit/bin/python reviewed_cut_benchmark.py \
+  --checkpoint /path/to/action-policy.pt --manifest benchmarks/open-films.json \
+  --media-dir /path/to/reviewed-film-files
+```
+
+The report separates the full Auto decision from localization with Split forced, and gives midpoint and adjacent-RGB baselines. It reports effects on continuous shots and results per film. Keep the manifest out of training and validation when using it as a final evaluation set.
+
 ## Reproduce the tests
 
 Run `python smoke.py --task auto --out /existing/empty/directory --vecp /path/to/target/release/kiyoedit` with the same environment. Add `--vision dinov2` to exercise the frozen visual backbone. The smoke test encodes 64 training clips, 16 validation clips, and 16 held-out clips, trains the action policy, applies all four decisions and exports video with audio. It also tests a 34-second Keep decision across two decoding windows. Use independent footage with human edits to measure editorial quality.

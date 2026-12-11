@@ -306,9 +306,12 @@ def boundary_scores(model, features):
     scores = model(*features)
     if not torch.isfinite(scores).all():
         raise ValueError("Policy generated non-finite scores")
-    rgb = features[0].float()
-    pixel_scores = (rgb[1:] - rgb[:-1]).abs().mean(dim=(1, 2, 3))
-    return scores, pixel_scores
+    return scores, rgb_boundary_scores(features[0])
+
+
+def rgb_boundary_scores(frames):
+    rgb = frames.float()
+    return (rgb[1:] - rgb[:-1]).abs().mean(dim=(1, 2, 3))
 
 
 def measure(comparisons):
@@ -508,7 +511,7 @@ def evaluate_joint(model, prepared):
 
 
 @torch.inference_mode()
-def decide_windows(model, features_by_window):
+def score_windows(model, features_by_window):
     total = 0
     peak = summation = None
     best_scores = torch.full((len(EDIT_TASKS),), float("-inf"))
@@ -527,7 +530,11 @@ def decide_windows(model, features_by_window):
         window_sum = evidence.sum(0)
         summation = window_sum if summation is None else summation + window_sum
         total += len(evidence)
-    return choose(model.classify(summation / total, peak), best_frames)
+    return model.classify(summation / total, peak), best_frames
+
+
+def decide_windows(model, features_by_window):
+    return choose(*score_windows(model, features_by_window))
 
 
 def decide_segment(model, segment):
