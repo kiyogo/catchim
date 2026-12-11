@@ -118,6 +118,9 @@ def encode(args, output):
              "-filter_complex_threads", "1", *args, "-t", str(FRAMES / FPS),
              "-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p",
              "-ac", "1", "-ar", "48000", "-c:a", "aac", str(output)])
+
+
+def check_example(output):
     probe = json.loads(command(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,nb_frames",
                                 "-of", "json", str(output)]))
     streams = {stream["codec_type"]: stream for stream in probe["streams"]}
@@ -191,7 +194,9 @@ def build_partition(name, sources, raw, staging, destination, rng):
                 for action, base in (("keep", 0), ("split", 0), ("trim-start", 0), ("trim-end", 1)):
                     cut = rng.randrange(18, FRAMES - 17)
                     filename = f"{project}-{variant + 1}-{action}.mp4"
-                    edited_clip(clips[base], clips[1], directory / filename, action, cut)
+                    sample = directory / filename
+                    edited_clip(clips[base], clips[1], sample, action, cut)
+                    check_example(sample)
                     labels.append(label(destination / name / filename, project, action, cut))
                     indexes = (0, 1) if action == "split" else (base,)
                     provenance.append({
