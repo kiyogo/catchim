@@ -3,6 +3,34 @@
 
 namespace catchim::editor {
 
+ReplaceAnimationChannelCommand::ReplaceAnimationChannelCommand(
+    Timeline& timeline, core::ClipId clip, AnimationChannel channel)
+    : timeline_(timeline), clip_(std::move(clip)), channel_(std::move(channel)) {}
+
+bool ReplaceAnimationChannelCommand::execute() {
+    auto* clip = timeline_.findClip(clip_);
+    const auto* track = timeline_.findTrackContainingClip(clip_);
+    if (!clip || !track || track->isLocked()) return false;
+    if (const auto* active = clip->findAnimationChannel(channel_.propertyName())) {
+        previous_ = *active;
+    } else {
+        previous_.reset();
+    }
+    clip->animationChannels().insert_or_assign(channel_.propertyName(), channel_);
+    return true;
+}
+
+bool ReplaceAnimationChannelCommand::undo() {
+    auto* clip = timeline_.findClip(clip_);
+    if (!clip) return false;
+    if (previous_) {
+        clip->animationChannels().insert_or_assign(channel_.propertyName(), *previous_);
+    } else {
+        clip->removeAnimationChannel(channel_.propertyName());
+    }
+    return true;
+}
+
 // ==========================================
 // UpsertKeyframeCommand
 // ==========================================

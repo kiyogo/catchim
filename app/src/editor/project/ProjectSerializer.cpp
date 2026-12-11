@@ -1,8 +1,62 @@
 #include "ProjectSerializer.h"
+#include <limits>
+#include <stdexcept>
 
 namespace catchim::editor {
 
 namespace {
+
+nlohmann::json channelToJson(const AnimationChannel& channel) {
+    auto frames = nlohmann::json::array();
+    for (const auto& frame : channel.keyframes()) {
+        const char* interpolation = "linear";
+        if (frame.interpolation == KeyframeInterpolation::Bezier) interpolation = "bezier";
+        if (frame.interpolation == KeyframeInterpolation::Hold) interpolation = "hold";
+        frames.push_back({{"time", frame.time.ticks()}, {"value", frame.value}, {"interpolation", interpolation},
+                          {"leftHandle", {frame.leftHandle.x, frame.leftHandle.y}},
+                          {"rightHandle", {frame.rightHandle.x, frame.rightHandle.y}},
+                          {"bezier", {frame.bezierX1, frame.bezierY1, frame.bezierX2, frame.bezierY2}}});
+    }
+    return {{"defaultValue", channel.defaultValue()}, {"keyframes", std::move(frames)}};
+}
+
+AnimationChannel channelFromJson(const std::string& property, const nlohmann::json& entry) {
+    AnimationChannel channel(property, entry.at("defaultValue").get<double>());
+    const auto& frames = entry.at("keyframes");
+    if (!frames.is_array()) throw std::invalid_argument("Animation keyframes must be an array");
+    channel.keyframes().reserve(frames.size());
+    for (const auto& serialized : frames) {
+        Keyframe frame;
+        const auto& time = serialized.at("time");
+        if (!time.is_number_integer() ||
+            (time.is_number_unsigned() && time.get<std::uint64_t>() >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+            throw std::invalid_argument("Animation keyframe time must be an integer tick");
+        }
+        frame.time = core::TimelineTime::fromTicks(time.get<std::int64_t>());
+        frame.value = serialized.at("value").get<double>();
+        const auto interpolation = serialized.at("interpolation").get<std::string>();
+        if (interpolation == "bezier") {
+            frame.interpolation = KeyframeInterpolation::Bezier;
+        } else if (interpolation == "hold") {
+            frame.interpolation = KeyframeInterpolation::Hold;
+        } else if (interpolation != "linear") {
+            throw std::invalid_argument("Unknown keyframe interpolation");
+        }
+        const auto& left = serialized.at("leftHandle");
+        const auto& right = serialized.at("rightHandle");
+        const auto& bezier = serialized.at("bezier");
+        frame.leftHandle = {left.at(0).get<double>(), left.at(1).get<double>()};
+        frame.rightHandle = {right.at(0).get<double>(), right.at(1).get<double>()};
+        frame.bezierX1 = bezier.at(0).get<double>();
+        frame.bezierY1 = bezier.at(1).get<double>();
+        frame.bezierX2 = bezier.at(2).get<double>();
+        frame.bezierY2 = bezier.at(3).get<double>();
+        channel.keyframes().push_back(std::move(frame));
+    }
+    channel.sortKeyframes();
+    return channel;
+}
 
 nlohmann::json clipToJson(const Clip& clip) {
     nlohmann::json j;
@@ -22,6 +76,13 @@ nlohmann::json clipToJson(const Clip& clip) {
     j["hidden"] = clip.isHidden();
     j["muted"] = clip.isMuted();
     j["params"] = clip.params();
+    if (!clip.animationChannels().empty()) {
+        auto channels = nlohmann::json::object();
+        for (const auto& [property, channel] : clip.animationChannels()) {
+            channels[property] = channelToJson(channel);
+        }
+        j["animationChannels"] = std::move(channels);
+    }
 
     nlohmann::json masksJson = nlohmann::json::array();
     for (const auto& m : clip.masks()) {
@@ -67,6 +128,13 @@ Clip clipFromJson(const nlohmann::json& j) {
     clip.setMuted(j.value("muted", false));
     if (j.contains("params") && j["params"].is_object()) {
         clip.setParams(j["params"]);
+    }
+    if (j.contains("animationChannels")) {
+        const auto& channels = j.at("animationChannels");
+        if (!channels.is_object()) throw std::invalid_argument("Animation channels must be an object");
+        for (const auto& [property, channel] : channels.items()) {
+            clip.animationChannels().emplace(property, channelFromJson(property, channel));
+        }
     }
     if (j.contains("masks") && j["masks"].is_array()) {
         std::vector<MaskInstance> masks;

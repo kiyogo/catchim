@@ -11,6 +11,20 @@
 
 namespace catchim::editor {
 
+class ReplaceAnimationChannelCommand : public EditorCommand {
+public:
+    ReplaceAnimationChannelCommand(Timeline& timeline, core::ClipId clip, AnimationChannel channel);
+    bool execute() override;
+    bool undo() override;
+    std::string name() const override { return "Replace Animation Channel"; }
+
+private:
+    Timeline& timeline_;
+    core::ClipId clip_;
+    AnimationChannel channel_;
+    std::optional<AnimationChannel> previous_;
+};
+
 /**
  * @brief Command to insert or update a keyframe on a clip's animation channel.
  * Corresponds to web/src/commands/timeline/element/keyframes/upsert-keyframe.ts.

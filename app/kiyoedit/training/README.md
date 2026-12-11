@@ -85,6 +85,21 @@ python mix_policy.py apply --checkpoint /new/path/mix.pt --socket /tmp/catchim-v
 
 Training fits a regularized regression on the CPU. Evaluation reports gain error on held-out approved mixes and compares it with a fixed foreground/background ratio calibrated on training data. The applied gain is a clip property that can be adjusted in the native inspector or reverted with Undo.
 
+## Learn when to duck background audio
+
+Approve selected foreground and background clips with **Ctrl+Shift+L** after adding linear volume keyframes to the background. The recorder stores their clip-local positions and dB levels. Use distinct source material per partition. Train on examples containing both restored and lowered gain. The classifier learns when to lower the bed from foreground audio. The separate static mix checkpoint supplies the lowered gain, and the applied native volume channel ramps into and out of detected speech. Up to two minutes of overlap are analyzed per pair.
+
+```sh
+python duck_policy.py train --device vulkan --train /path/to/train.jsonl \
+  --validation /path/to/validation.jsonl --output /new/path/duck.pt
+python duck_policy.py evaluate --checkpoint /new/path/duck.pt --test /path/to/test.jsonl
+python duck_policy.py apply --checkpoint /new/path/duck.pt --mix-checkpoint /path/to/mix.pt \
+  --socket /tmp/catchim-vecp-... --reference voice-id --bed music-id \
+  --save-project /new/path/ducked.catchim --export /new/path/ducked.mp4
+```
+
+Evaluation reports precision, recall and F1 per 50 ms frame against the approved envelope, beside an energy threshold calibrated on validation. The app keeps the resulting keyframes editable and one Undo restores the original static gain. Existing volume automation is protected from automatic replacement.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

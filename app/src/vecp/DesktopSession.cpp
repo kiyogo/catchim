@@ -6,6 +6,7 @@
 #include "editor/history/commands/AdvancedTimelineCommands.h"
 #include "editor/history/commands/BatchCommand.h"
 #include "editor/history/commands/ElementCommands.h"
+#include "editor/history/commands/KeyframeCommands.h"
 #include "editor/history/commands/TimelineCommands.h"
 #include "media/MediaLibrary.h"
 #include <cmath>
@@ -114,6 +115,39 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const media::MediaLibrary& 
     if (!targets.insert(id.str()).second) {
         return EditError{"invalid_action", "A desktop batch may target each original clip only once"};
     }
+    if (action["type"] == "audio.set_gain_envelope") {
+        if (!fields(action, {"type", "clip", "points"}) || !action["points"].is_array() ||
+            action["points"].size() < 2 || action["points"].size() > 1024) {
+            return EditError{"invalid_action", "Expected 2–1024 points for audio.set_gain_envelope"};
+        }
+        const auto* track = timeline.findTrackContainingClip(id);
+        const auto asset = library.findAsset(clip->mediaId());
+        const auto base = track ? staticGainDb(*clip, *track, asset.get()) : std::nullopt;
+        if (!track || track->isLocked() || !base) {
+            return EditError{"invalid_action", "Envelope requires static, audible, unprocessed audio on an unlocked track"};
+        }
+        const auto duration = static_cast<std::uint64_t>(clip->duration().ticks());
+        editor::AnimationChannel channel("volume", *base);
+        auto& keyframes = channel.keyframes();
+        keyframes.reserve(action["points"].size());
+        for (const auto& point : action["points"]) {
+            if (!fields(point, {"time_ticks", "gain_db"}) || !point["time_ticks"].is_number_unsigned() ||
+                !point["gain_db"].is_number()) {
+                return EditError{"invalid_action", "Each envelope point needs clip-local ticks and a gain in dB"};
+            }
+            const auto ticks = point["time_ticks"].get<std::uint64_t>();
+            const auto gain = point["gain_db"].get<double>();
+            if (ticks > duration || (!keyframes.empty() && ticks <= static_cast<std::uint64_t>(keyframes.back().time.ticks())) ||
+                !std::isfinite(gain) || gain != audio::AudioPlaybackEngine::clampDb(gain)) {
+                return EditError{"invalid_action", "Envelope ticks must increase within the clip and gain must be in [-60, 12] dB"};
+            }
+            keyframes.push_back({TimelineTime::fromTicks(static_cast<std::int64_t>(ticks)), gain});
+        }
+        if (keyframes.front().time != TimelineTime::zero() || keyframes.back().time != clip->duration()) {
+            return EditError{"invalid_action", "The first and last envelope points must cover the full clip"};
+        }
+        return std::make_unique<editor::ReplaceAnimationChannelCommand>(timeline, id, std::move(channel));
+    }
     if (action["type"] == "audio.set_gain") {
         if (!fields(action, {"type", "clip", "gain_db"}) || !action["gain_db"].is_number()) {
             return EditError{"invalid_action", "Expected audio.set_gain with a clip ID and gain in dB"};
@@ -192,6 +226,7 @@ json editResult(const editor::Timeline& timeline, const json& action,
         return {{"left", action["clip"]}, {"right", action["right"]}};
     }
     if (action["type"] == "timeline.delete") return {{"clip", action["clip"]}};
+    if (action["type"] == "audio.set_gain_envelope") return {{"clip", action["clip"]}, {"points", action["points"].size()}};
     if (action["type"] == "audio.set_gain") return {{"clip", action["clip"]}, {"gain_db", action["gain_db"]}};
     const auto* clip = timeline.findClip(core::ClipId(action["clip"].get<std::string>()));
     return {{"clip", action["clip"]}, {"start_ticks", clip->startTime().ticks()},
@@ -283,7 +318,7 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
                                 {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps",
-                                             "timeline.reorder", "audio.set_gain"}},
+                                             "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope"}},
                                 {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }

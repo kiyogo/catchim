@@ -32,6 +32,7 @@ JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
 FEATURE_CHECKPOINT = "kiyoedit.feature-policy/1"
 ORDER_SCHEMA = "kiyoedit.order/1"
 MIX_SCHEMA = "kiyoedit.mix/1"
+DUCK_SCHEMA = "kiyoedit.duck/1"
 JOINT_TASKS = ("auto", "assemble")
 TASKS = (*EDIT_TASKS, *JOINT_TASKS)
 SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim",
@@ -142,7 +143,7 @@ def read_labels(paths, task="split"):
                 try:
                     event = json.loads(line)
                     schema = event["schema"]
-                    if schema in (ORDER_SCHEMA, MIX_SCHEMA):
+                    if schema in (ORDER_SCHEMA, MIX_SCHEMA, DUCK_SCHEMA):
                         continue
                     if schema not in SCHEMA_ACTIONS:
                         raise ValueError("Unsupported recorder schema")

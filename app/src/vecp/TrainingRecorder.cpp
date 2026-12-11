@@ -97,7 +97,16 @@ bool TrainingRecorder::recordMix() {
         const auto* track = timeline.findTrackContainingClip(id);
         if (!clip || !track || (requireUnlocked && track->isLocked())) return nullptr;
         const auto asset = library_.findAsset(clip->mediaId());
-        const auto gain = staticGainDb(*clip, *track, asset.get());
+        // The second clip may have an approved envelope. Record its underlying static level.
+        const auto* curve = clip->findAnimationChannel("volume");
+        std::optional<double> gain;
+        if (requireUnlocked && curve && !curve->empty()) {
+            auto base = *clip;
+            base.removeAnimationChannel("volume");
+            gain = staticGainDb(base, *track, asset.get());
+        } else {
+            gain = staticGainDb(*clip, *track, asset.get());
+        }
         if (!gain) return nullptr;
         const auto path = mediaPath(*asset);
         if (path.empty()) return nullptr;
@@ -113,9 +122,22 @@ bool TrainingRecorder::recordMix() {
     const auto overlap = std::min(first->endTime(), second->endTime()) -
                          std::max(first->startTime(), second->startTime());
     if (overlap.ticks() < core::TICKS_PER_SECOND) return false;
-    return write({{"schema", "kiyoedit.mix/1"}, {"operation", "mix"},
-                  {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
-                  {"scene", scene->id().str()}, {"reference", std::move(reference)}, {"bed", std::move(bed)}});
+    nlohmann::json entry{{"schema", "kiyoedit.mix/1"}, {"operation", "mix"},
+                         {"event_id", core::UuidGenerator::generateUUID()}, {"project", project.metadata().id.str()},
+                         {"scene", scene->id().str()}, {"reference", std::move(reference)}, {"bed", std::move(bed)}};
+    if (const auto* curve = second->findAnimationChannel("volume"); curve && !curve->empty()) {
+        auto points = nlohmann::json::array();
+        for (const auto& keyframe : curve->keyframes()) {
+            if (keyframe.interpolation != editor::KeyframeInterpolation::Linear || !std::isfinite(keyframe.value) ||
+                keyframe.value < -60.0 || keyframe.value > 12.0) return false;
+            points.push_back({{"time_ticks", keyframe.time.ticks()}, {"gain_db", keyframe.value}});
+        }
+        if (points.size() < 2) return false;
+        entry["schema"] = "kiyoedit.duck/1";
+        entry["operation"] = "duck";
+        entry["points"] = std::move(points);
+    }
+    return write(entry);
 }
 
 void TrainingRecorder::record(editor::CommandHistory::Operation operation, const editor::EditorCommand& command) {

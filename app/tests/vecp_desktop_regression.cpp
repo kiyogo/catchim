@@ -1,4 +1,5 @@
 #include "editor/EditorEngine.h"
+#include "editor/project/ProjectSerializer.h"
 #include "media/MediaLibrary.h"
 #include "media/decoder/NativeVideoDecoder.h"
 #include "media/probe/MediaProbe.h"
@@ -149,6 +150,24 @@ void runOrder(const QString& videoPath) {
     const auto ordered = engine.saveProjectToJson();
     require(engine.undo() && engine.saveProjectToJson() == original && engine.redo() &&
             engine.saveProjectToJson() == ordered, "order history did not round-trip");
+
+    auto& animation = timeline->findClip(a)->getOrCreateAnimationChannel("opacity", 0.75);
+    editor::Keyframe shape{};
+    shape.value = 0.5;
+    shape.interpolation = editor::KeyframeInterpolation::Bezier;
+    shape.leftHandle = {-0.12, 0.25};
+    shape.rightHandle = {0.34, 0.56};
+    shape.bezierX1 = 0.08;
+    shape.bezierY1 = 0.19;
+    shape.bezierX2 = 0.72;
+    shape.bezierY2 = 0.84;
+    animation.addOrUpdateKeyframe(shape);
+    animation.addOrUpdateKeyframe({TimelineTime::fromTicks(10000), 0.6, editor::KeyframeInterpolation::Hold});
+    animation.addOrUpdateKeyframe({TimelineTime::fromTicks(30000), 0.8});
+    const auto serialized = editor::ProjectSerializer::toJson(engine.project());
+    const auto loaded = editor::ProjectSerializer::fromJson(serialized);
+    require(loaded.ok() && editor::ProjectSerializer::toJson(loaded.value()) == serialized,
+            "opening a project changed native keyframe interpolation or curve handles");
 }
 
 void run() {
@@ -201,7 +220,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps", "timeline.reorder", "audio.set_gain", "audio.set_gain_envelope"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
@@ -988,6 +1007,56 @@ void runExport() {
     require(bedRatio > .20 && bedRatio < .31 && voiceRatio > .90 && voiceRatio < 1.10,
             "decoded MP4 does not reflect the requested attenuation of only the background");
     require(engine.undo() && engine.saveProjectToJson() == preMix, "Undo did not restore the pre-mix project");
+    request["expected_revision"] = engine.editRevision();
+
+    const auto points = json::array({{{"time_ticks", 0}, {"gain_db", -12}},
+                                     {{"time_ticks", 120000}, {"gain_db", -12}},
+                                     {{"time_ticks", 168000}, {"gain_db", 0}},
+                                     {{"time_ticks", 300000}, {"gain_db", 0}}});
+    const auto envelope = json{{"type", "audio.set_gain_envelope"}, {"clip", "bed"}, {"points", points}};
+    auto invalidEnvelope = envelope;
+    invalidEnvelope["points"][2]["time_ticks"] = 120000;
+    const auto beforeEnvelope = engine.editRevision();
+    require(changeGain(json::array({invalidEnvelope}))["error"]["code"] == "invalid_action" &&
+            engine.editRevision() == beforeEnvelope, "envelope accepted duplicate ticks");
+    const auto shaped = changeGain(json::array({envelope}));
+    require(shaped["result"]["points"] == 4 && shaped["revision"] == beforeEnvelope + 1,
+            "envelope did not install one native animation channel");
+    require(changeGain(json::array({envelope}))["error"]["code"] == "invalid_action",
+            "envelope overwrote existing automation");
+    engine.selectClips({core::ClipId("red"), core::ClipId("bed")});
+    require(recorder.recordMix(), "could not approve native gain envelope");
+    const auto journal = fileContents(mixFile).trimmed().split('\n');
+    const auto dynamicLabel = json::parse(journal.back().toStdString());
+    require(journal.size() == 2 && dynamicLabel["schema"] == "kiyoedit.duck/1" && dynamicLabel["points"] == points,
+            "training record lost the envelope's tick positions or levels");
+    auto dynamicExport = request;
+    const auto dynamicPath = dir.filePath("envelope.mp4");
+    dynamicExport["path"] = dynamicPath.toStdString();
+    dynamicExport["expected_revision"] = engine.editRevision();
+    require(client.request(dynamicExport, false, 30000)["result"]["duration_frames"] == 60,
+            "could not export the envelope");
+    const auto ducked = mediaCommand("ffmpeg", {"-v", "error", "-i", dynamicPath, "-vn", "-ac", "1",
+                                               "-f", "f32le", "pipe:1"});
+    require(ducked.size() >= 120000 * 4, "could not decode the envelope export");
+    const auto during = amplitude(ducked, 38400, 880) / amplitude(pcm, 38400, 880);
+    const auto after = amplitude(ducked, 86400, 880) / amplitude(pcm, 86400, 880);
+    require(during > .20 && during < .31 && after > .90 && after < 1.10 &&
+            amplitude(ducked, 38400, 440) / amplitude(pcm, 38400, 440) > .90,
+            "decoded AAC did not lower and restore only the bed");
+    const auto envelopeProject = dir.filePath("envelope.catchim");
+    require(client.request({{"type", "project.save"}, {"expected_revision", engine.editRevision()},
+                            {"path", envelopeProject.toStdString()}}).contains("result"),
+            "could not save the native envelope");
+    const auto reopenedPath = dir.filePath("envelope-reopened.mp4");
+    verifyReopenedProject(engine, library, envelopeProject, reopenedPath, 60);
+    const auto reopened = mediaCommand("ffmpeg", {"-v", "error", "-i", reopenedPath, "-vn", "-ac", "1",
+                                                  "-f", "f32le", "pipe:1"});
+    require(reopened.size() == ducked.size() &&
+            std::abs(amplitude(reopened, 38400, 880) - amplitude(ducked, 38400, 880)) < .003 &&
+            std::abs(amplitude(reopened, 86400, 880) - amplitude(ducked, 86400, 880)) < .003,
+            "saved project did not retain the rendered gain envelope");
+    require(engine.undo() && engine.saveProjectToJson() == preMix, "Undo did not remove the envelope");
     request["expected_revision"] = engine.editRevision();
 
     // Exercise a forward seek beyond the playback cache and a backward scrub.

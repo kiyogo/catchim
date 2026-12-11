@@ -11,7 +11,7 @@ import subprocess
 import torch
 
 from cut_policy import (
-    FORMATS, MIX_SCHEMA, ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, command, desktop_output_paths,
+    DUCK_SCHEMA, FORMATS, MIX_SCHEMA, ORDER_SCHEMA, SCHEMA_ACTIONS, TICKS, DesktopClient, command, desktop_output_paths,
     export_dimensions, input_args, integer, nearest, partition_identity, publish_desktop, require_disjoint,
     save_checkpoint,
 )
@@ -64,7 +64,7 @@ def read_mixes(paths):
                 try:
                     item = json.loads(line)
                     schema = item["schema"]
-                    if schema in SCHEMA_ACTIONS or schema == ORDER_SCHEMA:
+                    if schema in SCHEMA_ACTIONS or schema in (ORDER_SCHEMA, DUCK_SCHEMA):
                         continue
                     if schema != MIX_SCHEMA or item["operation"] != "mix":
                         raise ValueError("Unsupported mix label")
@@ -89,6 +89,22 @@ def mix_identity(samples, hashes):
                               (clip.path for item in samples for clip in (item.reference, item.bed)), hashes)
 
 
+def decode_audio(clip, source, length):
+    count = nearest(Fraction(length * SAMPLE_RATE, TICKS))
+    raw = command(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-ss", f"{source / TICKS:.8f}",
+                   *input_args(clip.path, FORMATS + ",wav,ogg,mp3,flac,aac"),
+                   "-map", "0:a:0", "-vn", "-t", f"{length / TICKS:.8f}", "-ac", "2",
+                   "-af", f"aresample={SAMPLE_RATE}:async=1:first_pts=0", "-ar", str(SAMPLE_RATE),
+                   "-f", "f32le", "pipe:1"])
+    samples = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(-1, 2) if raw else torch.empty((0, 2))
+    # Match the desktop mixer's silent tail if an audio stream ends before the picture.
+    if len(samples) < count:
+        samples = torch.nn.functional.pad(samples, (0, 0, 0, count - len(samples)))
+    if not torch.isfinite(samples).all():
+        raise ValueError(f"Non-finite audio samples in {clip.path}")
+    return samples[:count]
+
+
 def audio_windows(clip, start, duration):
     base = clip.source_in + start - clip.start
     if duration <= 18 * TICKS:
@@ -97,19 +113,7 @@ def audio_windows(clip, start, duration):
         width = 6 * TICKS
         ranges = [(base + offset, width) for offset in (0, (duration - width) // 2, duration - width)]
     for source, length in ranges:
-        count = nearest(Fraction(length * SAMPLE_RATE, TICKS))
-        raw = command(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-ss", f"{source / TICKS:.8f}",
-                       *input_args(clip.path, FORMATS + ",wav,ogg,mp3,flac,aac"),
-                       "-map", "0:a:0", "-vn", "-t", f"{length / TICKS:.8f}", "-ac", "2",
-                       "-af", f"aresample={SAMPLE_RATE}:async=1:first_pts=0", "-ar", str(SAMPLE_RATE),
-                       "-f", "f32le", "pipe:1"])
-        samples = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(-1, 2) if raw else torch.empty((0, 2))
-        # Match the desktop mixer's silent tail if an audio stream ends before the picture.
-        if len(samples) < count:
-            samples = torch.nn.functional.pad(samples, (0, 0, 0, count - len(samples)))
-        if not torch.isfinite(samples).all():
-            raise ValueError(f"Non-finite audio samples in {clip.path}")
-        yield samples[:count]
+        yield decode_audio(clip, source, length)
 
 
 def audio_features(clip, start, duration):
@@ -208,6 +212,21 @@ def evaluate(checkpoint, test_paths):
             "calibrated_gap_db": state["calibrated_gap_db"]}
 
 
+def observed_pair(timeline, reference_id, bed_id):
+    if reference_id == bed_id:
+        raise ValueError("Choose two distinct audio clips")
+    if timeline["ticks_per_second"] != TICKS:
+        raise ValueError("Unexpected desktop timebase")
+    clips = {clip["id"]: (clip, track["locked"]) for track in timeline["tracks"] for clip in track["clips"]}
+    pair = []
+    for ident in (reference_id, bed_id):
+        clip, locked = clips.get(ident, ({}, False))
+        if "static_audio" not in clip or (ident == bed_id and locked):
+            raise ValueError(f"{ident}: choose an audible, unprocessed clip and an unlocked background track")
+        pair.append(sound({**clip, **clip["static_audio"]}))
+    return pair
+
+
 def apply(checkpoint, socket, reference_id, bed_id, output, project_output):
     output, project_output = desktop_output_paths(output, project_output)
     if reference_id == bed_id:
@@ -221,15 +240,7 @@ def apply(checkpoint, socket, reference_id, bed_id, output, project_output):
                 raise ValueError(f"This desktop build does not advertise {request}")
         observation = client.request({"type": "timeline.inspect"})
         timeline = observation["result"]
-        if timeline["ticks_per_second"] != TICKS:
-            raise ValueError("Unexpected desktop timebase")
-        clips = {clip["id"]: (clip, track["locked"]) for track in timeline["tracks"] for clip in track["clips"]}
-        pair = []
-        for ident in (reference_id, bed_id):
-            clip, locked = clips.get(ident, ({}, False))
-            if "static_audio" not in clip or (ident == bed_id and locked):
-                raise ValueError(f"{ident}: choose an audible, unprocessed clip and an unlocked background track")
-            pair.append(sound({**clip, **clip["static_audio"]}))
+        pair = observed_pair(timeline, reference_id, bed_id)
         dimensions = export_dimensions(timeline) if output is not None else None
         row = features(*pair)
         gain = round(float(predict(row, load_mix_policy(checkpoint))), 2)
