@@ -26,11 +26,16 @@ public:
     bool undo() override;
     std::string name() const override { return "Delete Clip"; }
 
+    const Timeline& timeline() const noexcept { return timeline_; }
+    const std::optional<Clip>& removedClip() const noexcept { return removedClip_; }
+    const std::string& eventId() const noexcept { return eventId_; }
+
 private:
     Timeline& timeline_;
     core::ClipId clipId_;
     std::optional<core::TrackId> originalTrackId_{std::nullopt};
     std::optional<Clip> removedClip_{std::nullopt};
+    std::string eventId_;
 };
 
 class MoveClipCommand : public EditorCommand {

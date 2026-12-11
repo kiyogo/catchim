@@ -92,7 +92,7 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::F
                          std::unordered_set<std::string>& targets, std::unordered_set<std::string>& created) {
     if (!action.is_object() || !action.contains("type") || !action.contains("clip") ||
         !action["clip"].is_string()) {
-        return EditError{"invalid_action", "Expected timeline.split or timeline.trim with a clip ID"};
+        return EditError{"invalid_action", "Expected a timeline edit with a clip ID"};
     }
 
     const core::ClipId id(action["clip"].get<std::string>());
@@ -103,6 +103,16 @@ PreparedEdit prepareEdit(editor::Timeline& timeline, const json& action, core::F
     }
     if (!isPlainVideo(*clip)) {
         return EditError{"invalid_action", "Timeline edits require forward 1x video without keyframes"};
+    }
+    if (action["type"] == "timeline.delete") {
+        if (!fields(action, {"type", "clip"})) {
+            return EditError{"invalid_action", "Expected timeline.delete with a clip ID"};
+        }
+        const auto* track = timeline.findTrackContainingClip(id);
+        if (!track || track->isLocked()) {
+            return EditError{"invalid_action", "Cannot delete a clip on a locked track"};
+        }
+        return std::make_unique<editor::DeleteClipCommand>(timeline, id);
     }
     if (action["type"] == "timeline.trim") {
         if (!fields(action, {"type", "clip", "source"}) || !fields(action["source"], {"start", "end"}) ||
@@ -151,6 +161,7 @@ json editResult(const editor::Timeline& timeline, const json& action,
     if (action["type"] == "timeline.split") {
         return {{"left", action["clip"]}, {"right", action["right"]}};
     }
+    if (action["type"] == "timeline.delete") return {{"clip", action["clip"]}};
     const auto* clip = timeline.findClip(core::ClipId(action["clip"].get<std::string>()));
     return {{"clip", action["clip"]}, {"start_ticks", clip->startTime().ticks()},
             {"duration_ticks", clip->duration().ticks()}, {"source_in_ticks", clip->trimStart().ticks()}};
@@ -202,7 +213,8 @@ DesktopResponse DesktopSession::dispatch(std::string_view line, bool canEdit) {
         auto requests = json::array({"capabilities", "timeline.inspect", "actions.apply", "project.save"});
         if (exportAvailable_) requests.push_back("export.video");
         return reply("result", {{"backend", "catchim.desktop"}, {"requests", std::move(requests)},
-                                {"actions", {"timeline.split", "timeline.trim", "timeline.close_gaps"}}, {"max_batch", maxBatch},
+                                {"actions", {"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps"}},
+                                {"max_batch", maxBatch},
                                 {"max_line_bytes", maxRequestBytes}});
     }
     auto* timeline = engine_.activeTimeline();

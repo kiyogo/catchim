@@ -30,6 +30,10 @@ uv pip install --python ~/.venvs/kiyoedit/bin/python 'torch==2.7.1+cpu' --index-
   --checkpoint /new/path/action-policy.pt --test /path/to/test.jsonl
 ```
 
+Use `--task assemble` on the `inspect-dataset` and `train` commands to add a **Drop** decision to Keep, Split, Trim start and Trim end. In a recording session, select a video clip and press **Delete** to capture its prior source range as a Drop example. An Undo deactivates that label and Redo restores it. Use all five decisions in each partition. Existing Auto checkpoints and training commands keep the four-decision vocabulary.
+
+For Assemble with `--vision dinov2`, the policy uses the appearance descriptors of the sampled frames as well as the changes around frame boundaries. The `apply` command requires a desktop build that advertises `timeline.delete`. Use `--close-gaps` to remove empty intervals created by Drop in the same native Undo step. Scene mode stops if the policy proposes dropping every eligible clip. Select explicit clip IDs when you intend to remove those clips.
+
 Pass `--task trim-start` or `--task trim-end` to train from the corresponding manual edge gestures. Split remains the default for existing recordings and checkpoints. The evaluator automatically uses the task stored with the checkpoint.
 
 Repeat a dataset flag to load multiple sessions. Dataset inspection counts the active labels and checks all three partitions for shared project IDs or identical source bytes. Use different original footage even when the files are re-encoded. Auto evaluation reports the four-action confusion matrix, the rate of correct decisions within two frames, frame error on correctly identified edits, and the false edit rate on Keep examples. The dedicated Split and Trim tasks report cut error with midpoint and adjacent RGB-difference baselines.

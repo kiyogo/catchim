@@ -35,7 +35,7 @@ def boundary_pairs(count, stride):
 
 
 @torch.no_grad()
-def context_deltas(video, stride):
+def context_deltas(video, stride, include_appearance=False):
     sampled, before, after = boundary_pairs(len(video), stride)
     inputs = video[sampled].float() / 255
     mean = torch.tensor([0.485, 0.456, 0.406])[None, :, None, None]
@@ -46,4 +46,8 @@ def context_deltas(video, stride):
         for batch in inputs.split(BATCH)
     ])
     features = F.normalize(features, dim=1)
-    return (features[after] - features[before]).abs()
+    first, second = features[before], features[after]
+    changes = (second - first).abs()
+    if include_appearance:
+        return torch.cat((changes, (first + second) * 0.5), dim=1)
+    return changes

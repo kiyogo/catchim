@@ -68,23 +68,32 @@ void TrainingRecorder::record(editor::CommandHistory::Operation operation, const
     using Operation = editor::CommandHistory::Operation;
     const auto* split = dynamic_cast<const editor::SplitClipCommand*>(&command);
     const auto* trim = dynamic_cast<const editor::ManualTrimCommand*>(&command);
-    if (!file_.isOpen() || (!trim && (!split || !split->fromEditor() || !split->rightId()))) return;
-    const auto& timeline = trim ? trim->timeline() : split->timeline();
+    const auto* removal = dynamic_cast<const editor::DeleteClipCommand*>(&command);
+    if (!file_.isOpen() || (!removal && !trim && (!split || !split->fromEditor() || !split->rightId()))) return;
+    const auto& timeline = removal ? removal->timeline() : trim ? trim->timeline() : split->timeline();
     const auto& project = engine_.project();
     const auto scene = std::find_if(project.scenes().begin(), project.scenes().end(), [&](const auto& candidate) {
         return &candidate.timeline() == &timeline;
     });
     if (scene == project.scenes().end()) return;
     const auto key = project.metadata().id.str() + "/" + scene->id().str() + "/" +
-        (trim ? trim->eventId() : split->rightId()->str());
-    nlohmann::json entry{{"schema", trim ? "kiyoedit.trim/1" : "kiyoedit.split/1"}, {"event_id", key}};
+        (removal ? removal->eventId() : trim ? trim->eventId() : split->rightId()->str());
+    const auto* schema = removal ? "kiyoedit.drop/1" : trim ? "kiyoedit.trim/1" : "kiyoedit.split/1";
+    nlohmann::json entry{{"schema", schema}, {"event_id", key}};
     if (operation == Operation::Execute) {
-        const auto& id = trim ? trim->clip() : split->leftId();
-        const auto* clip = timeline.findClip(id);
+        if (removal && !removal->removedClip()) return;
+        const auto* clip = removal ? &*removal->removedClip() : timeline.findClip(trim ? trim->clip() : split->leftId());
         const auto metadata = sampleMetadata(project, *scene, clip, library_);
         if (metadata.is_null()) return;
         entry.update(metadata);
-        if (trim) {
+        const auto& id = clip->id();
+        if (removal) {
+            if (clip->trimStart().ticks() < 0 || std::round(clip->duration().toSeconds() * project.settings().fps.toFps()) < 2) {
+                return;
+            }
+            entry.update({{"operation", "drop"}, {"clip", id.str()}, {"source_in_ticks", clip->trimStart().ticks()},
+                          {"duration_ticks", clip->duration().ticks()}});
+        } else if (trim) {
             const auto& snapshot = trim->beforeSnapshot();
             const auto find = [&](const auto& tracks) -> const editor::Clip* {
                 for (const auto& track : tracks) {

@@ -1,5 +1,6 @@
 #include "TimelineCommands.h"
 #include "BatchCommand.h"
+#include "core/utils/UuidGenerator.h"
 #include <limits>
 
 namespace catchim::editor {
@@ -25,6 +26,7 @@ bool AddClipCommand::undo() {
 DeleteClipCommand::DeleteClipCommand(Timeline& timeline, core::ClipId clipId)
     : timeline_(timeline)
     , clipId_(std::move(clipId))
+    , eventId_(core::UuidGenerator::generateUUID())
 {
 }
 

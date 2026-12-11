@@ -11,6 +11,7 @@ import vision
 BANDS = 12
 EDIT_TASKS = ("split", "trim-start", "trim-end")
 DECISIONS = ("keep", *EDIT_TASKS)
+ASSEMBLY_DECISIONS = (*DECISIONS, "drop")
 
 
 @dataclass(frozen=True)
@@ -45,15 +46,18 @@ class CutPolicy(nn.Module):
 
 
 class JointPolicy(nn.Module):
-    def __init__(self, semantic=False):
+    def __init__(self, semantic=False, decisions=DECISIONS):
         super().__init__()
         self.semantic = semantic
+        self.decisions = decisions
         self.vision = visual_encoder()
         self.audio = nn.Sequential(nn.Linear(BANDS, 16), nn.GELU())
-        channels = (96 + 16) * 3 + (vision.CHANNELS if semantic else 0)
+        self.appearance = semantic and "drop" in decisions
+        context = vision.CHANNELS * (1 + self.appearance) if semantic else 0
+        channels = (96 + 16) * 3 + context
         self.boundary = nn.Sequential(nn.Linear(channels, 64), nn.GELU())
         self.rank = nn.Linear(64, len(EDIT_TASKS))
-        self.action = nn.Sequential(nn.Linear(128, 48), nn.GELU(), nn.Linear(48, len(DECISIONS)))
+        self.action = nn.Sequential(nn.Linear(128, 48), nn.GELU(), nn.Linear(48, len(decisions)))
 
     def encode(self, frames, audio, context):
         encoded = torch.cat((self.vision(frames.float() / 255.0), self.audio(audio)), dim=1)
@@ -74,7 +78,7 @@ class JointPolicy(nn.Module):
 
     def loss(self, features, decision):
         kinds, boundaries = self(*features)
-        kind = DECISIONS.index(decision.task)
+        kind = self.decisions.index(decision.task)
         loss = F.cross_entropy(kinds[None, :], torch.tensor([kind], device=kinds.device))
         if decision.cut is not None:
             target = torch.tensor([decision.cut - 1], device=kinds.device)
@@ -85,11 +89,14 @@ class JointPolicy(nn.Module):
 class FeaturePolicy(nn.Module):
     """Learn action and boundary classifiers over audiovisual window features."""
 
-    def __init__(self, semantic=False):
+    def __init__(self, semantic=False, decisions=DECISIONS):
         super().__init__()
         self.semantic = semantic
-        width = 48 + BANDS + 4 + (vision.CHANNELS if semantic else 0)
-        self.action = nn.Linear(width * 2, len(DECISIONS))
+        self.decisions = decisions
+        self.appearance = semantic and "drop" in decisions
+        context = vision.CHANNELS * (1 + self.appearance) if semantic else 0
+        width = 48 + BANDS + 4 + context
+        self.action = nn.Linear(width * 2, len(decisions))
         self.boundary = nn.Linear(width, len(DECISIONS))
         self.register_buffer("action_mean", torch.zeros(width * 2))
         self.register_buffer("action_scale", torch.ones(width * 2))
@@ -115,15 +122,15 @@ class FeaturePolicy(nn.Module):
         return scores[:, 1:] - scores[:, :1]
 
 
-def choose(kinds, frames):
+def choose(kinds, frames, decisions=DECISIONS):
     if not torch.isfinite(kinds).all():
         raise ValueError("Policy generated non-finite action scores")
-    kind = int(kinds.argmax())
-    return Decision(DECISIONS[kind], None if kind == 0 else int(frames[kind - 1]))
+    task = decisions[int(kinds.argmax())]
+    return Decision(task, int(frames[EDIT_TASKS.index(task)]) if task in EDIT_TASKS else None)
 
 
-def decision_metrics(comparisons):
-    matrix = {truth: {guess: 0 for guess in DECISIONS} for truth in DECISIONS}
+def decision_metrics(comparisons, decisions=DECISIONS):
+    matrix = {truth: {guess: 0 for guess in decisions} for truth in decisions}
     total = accurate = within_two = 0
     correct_edits = frame_error = 0
     for truth, guess in comparisons:

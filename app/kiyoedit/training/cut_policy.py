@@ -18,7 +18,7 @@ from torch.nn import functional as F
 
 import vision
 from policy_models import (
-    BANDS, DECISIONS, EDIT_TASKS, CutPolicy, Decision, FeaturePolicy, JointPolicy, choose, decision_metrics,
+    ASSEMBLY_DECISIONS, BANDS, DECISIONS, EDIT_TASKS, CutPolicy, Decision, FeaturePolicy, JointPolicy, choose, decision_metrics,
 )
 
 TICKS = 120_000
@@ -30,8 +30,14 @@ FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 CHECKPOINT = "kiyoedit.cut-policy/1"
 JOINT_CHECKPOINT = "kiyoedit.action-policy/1"
 FEATURE_CHECKPOINT = "kiyoedit.feature-policy/1"
-TASKS = (*EDIT_TASKS, "auto")
-SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim", "kiyoedit.keep/1": "keep"}
+JOINT_TASKS = ("auto", "assemble")
+TASKS = (*EDIT_TASKS, *JOINT_TASKS)
+SCHEMA_ACTIONS = {"kiyoedit.split/1": "split", "kiyoedit.trim/1": "trim",
+                  "kiyoedit.keep/1": "keep", "kiyoedit.drop/1": "drop"}
+
+
+def action_vocabulary(task):
+    return ASSEMBLY_DECISIONS if task == "assemble" else DECISIONS
 
 
 @dataclass(frozen=True)
@@ -77,8 +83,10 @@ def frames_at(ticks, fps):
 
 def example_for(event, task):
     operation = event["operation"]
-    if operation in ("split", "keep"):
-        if task != "auto" and task != operation:
+    if operation in ("split", "keep", "drop"):
+        if operation == "drop" and task != "assemble":
+            return None
+        if task not in JOINT_TASKS and task != operation:
             return None
         start = integer(event["source_in_ticks"])
         duration = integer(event["duration_ticks"])
@@ -102,7 +110,7 @@ def example_for(event, task):
             label, offset = "trim-end", new_duration
         else:
             return None
-        if task != "auto" and task != label:
+        if task not in JOINT_TASKS and task != label:
             return None
     rate = event["fps"]
     fps = fps_ratio(rate["numerator"], rate["denominator"])
@@ -152,11 +160,11 @@ def read_labels(paths, task="split"):
                         raise ValueError("Invalid undo, redo or operation")
                 except (KeyError, TypeError, ValueError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error
-        keys = enabled if task == "auto" else records
+        keys = enabled if task in JOINT_TASKS else records
         applied.extend(records[key] for key in keys if key in enabled and records[key] is not None)
     if not applied:
         raise ValueError(f"No active recorded edits for {task}")
-    if task == "auto":
+    if task in JOINT_TASKS:
         latest = {}
         for example in applied:
             latest[example.project, example.scene, example.segment] = example
@@ -192,8 +200,8 @@ def validate_partitions(train, validation):
     return {key: sorted(set(first[key]) | set(second[key])) for key in first}
 
 
-def require_decisions(name, examples):
-    counts = {decision: 0 for decision in DECISIONS}
+def require_decisions(name, examples, task="auto"):
+    counts = {decision: 0 for decision in action_vocabulary(task)}
     for example in examples:
         counts[example.decision.task] += 1
     missing = [decision for decision, count in counts.items() if not count]
@@ -202,12 +210,12 @@ def require_decisions(name, examples):
     return counts
 
 
-def inspect_dataset(train_logs, validation_logs, test_logs):
-    training = read_labels(train_logs, "auto")
-    validation = read_labels(validation_logs, "auto")
-    test = read_labels(test_logs, "auto")
+def inspect_dataset(train_logs, validation_logs, test_logs, task="auto"):
+    training = read_labels(train_logs, task)
+    validation = read_labels(validation_logs, task)
+    test = read_labels(test_logs, task)
     require_disjoint(validate_partitions(training, validation), identity(test, {}))
-    return {name: require_decisions(name, examples) for name, examples in (
+    return {name: require_decisions(name, examples, task) for name, examples in (
         ("train", training), ("validation", validation), ("test", test),
     )}
 
@@ -230,7 +238,7 @@ def frame_limit(fps):
     return min(MAX_FRAMES, int(MAX_SECONDS * fps))
 
 
-def decode(segment, semantic=False):
+def decode(segment, semantic=False, include_appearance=False):
     if not 2 <= segment.frames <= frame_limit(segment.fps) or segment.start_ticks < 0:
         raise ValueError("Inference window must contain at least 2 frames and fit the model limit")
     location = input_args(segment.path)
@@ -267,7 +275,7 @@ def decode(segment, semantic=False):
             audio = F.adaptive_avg_pool1d(fft[:, None, :], BANDS).squeeze(1)
             audio = torch.log1p(audio * 100)
     if semantic:
-        context = vision.context_deltas(video, stride=max(1, nearest(segment.fps / 4)))
+        context = vision.context_deltas(video, max(1, nearest(segment.fps / 4)), include_appearance)
         video = F.interpolate(video.float(), size=(SIZE, SIZE), mode="area").round().to(torch.uint8)
     else:
         context = torch.empty((len(video) - 1, 0))
@@ -290,12 +298,12 @@ def fit_window(example, rng):
                    example.project, Decision(example.decision.task, cut), example.scene)
 
 
-def prepare(examples, directory, rng, semantic=False):
+def prepare(examples, directory, rng, semantic=False, include_appearance=False):
     directory.mkdir()
     paths = []
     for index, example in enumerate(examples):
         example = fit_window(example, rng)
-        features = decode(example.segment, semantic)
+        features = decode(example.segment, semantic, include_appearance)
         path = directory / f"{index}.pt"
         torch.save((features, example.decision.task, example.cut), path)
         paths.append(path)
@@ -343,28 +351,29 @@ def evaluate(model, paths):
 def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split", device="cpu"):
     if output.exists():
         raise ValueError("Checkpoint path already exists")
-    if device not in ("cpu", "vulkan") or (device == "vulkan" and task != "auto"):
-        raise ValueError("Vulkan training requires --task auto")
+    if device not in ("cpu", "vulkan") or (device == "vulkan" and task not in JOINT_TASKS):
+        raise ValueError("Vulkan training requires --task auto or --task assemble")
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     generator = torch.Generator().manual_seed(seed)
     training, validation = read_labels(train_logs, task), read_labels(valid_logs, task)
     seen = validate_partitions(training, validation)
-    joint = task == "auto"
+    joint = task in JOINT_TASKS
     if joint:
-        require_decisions("train", training)
-        require_decisions("validation", validation)
+        require_decisions("train", training, task)
+        require_decisions("validation", validation, task)
     if device == "vulkan":
-        schema, model = FEATURE_CHECKPOINT, FeaturePolicy(semantic)
+        schema, model = FEATURE_CHECKPOINT, FeaturePolicy(semantic, action_vocabulary(task))
     elif joint:
-        schema, model = JOINT_CHECKPOINT, JointPolicy(semantic)
+        schema, model = JOINT_CHECKPOINT, JointPolicy(semantic, action_vocabulary(task))
     else:
         schema, model = CHECKPOINT, CutPolicy(semantic)
     with tempfile.TemporaryDirectory(prefix="kiyoedit-prepare-") as temp, ExitStack() as resources:
         cache = Path(temp)
-        train_paths = prepare(training, cache / "train", generator, semantic)
+        include_appearance = joint and model.appearance
+        train_paths = prepare(training, cache / "train", generator, semantic, include_appearance)
         if joint:
-            val_paths = prepare_joint_validation(validation, cache / "validation", semantic)
+            val_paths = prepare_joint_validation(validation, cache / "validation", semantic, include_appearance)
             validate = evaluate_joint
         else:
             val_paths = prepare(validation, cache / "validation", generator, semantic)
@@ -431,14 +440,17 @@ def load_model(checkpoint):
     task = state.get("task", "split")
     schema = state["schema"]
     if (schema, task) not in {(CHECKPOINT, edit) for edit in EDIT_TASKS} | {
-        (JOINT_CHECKPOINT, "auto"), (FEATURE_CHECKPOINT, "auto"),
+        (kind, joint_task) for kind in (JOINT_CHECKPOINT, FEATURE_CHECKPOINT) for joint_task in JOINT_TASKS
     }:
         raise ValueError("Unsupported KiyoEdit checkpoint or editing task")
     backbone = state.get("vision", "rgb")
     if backbone not in ("rgb", vision.NAME):
         raise ValueError("Unsupported vision backbone in the checkpoint")
     policy = {CHECKPOINT: CutPolicy, JOINT_CHECKPOINT: JointPolicy, FEATURE_CHECKPOINT: FeaturePolicy}[schema]
-    model = policy(semantic=backbone == vision.NAME)
+    if task in JOINT_TASKS:
+        model = policy(semantic=backbone == vision.NAME, decisions=action_vocabulary(task))
+    else:
+        model = policy(semantic=backbone == vision.NAME)
     model.load_state_dict(state["weights"])
     model.eval()
     return model, state
@@ -481,17 +493,17 @@ def rank_segment(model, segment):
     return best_frame, pixel_frame
 
 
-def decoded_windows(segment, semantic):
+def decoded_windows(segment, semantic, include_appearance=False):
     for window, first, keep in windows(segment):
-        yield decode(window, semantic), first, keep
+        yield decode(window, semantic, include_appearance), first, keep
 
 
-def prepare_joint_validation(examples, directory, semantic):
+def prepare_joint_validation(examples, directory, semantic, include_appearance=False):
     directory.mkdir()
     prepared = []
     for index, example in enumerate(examples):
         paths = []
-        for offset, (features, first, keep) in enumerate(decoded_windows(example.segment, semantic)):
+        for offset, (features, first, keep) in enumerate(decoded_windows(example.segment, semantic, include_appearance)):
             path = directory / f"{index}-{offset}.pt"
             torch.save((features, first, keep.start, keep.stop), path)
             paths.append(path)
@@ -507,7 +519,8 @@ def cached_windows(paths):
 
 def evaluate_joint(model, prepared):
     model.eval()
-    return decision_metrics((decision, decide_windows(model, cached_windows(paths))) for decision, paths in prepared)
+    pairs = ((decision, decide_windows(model, cached_windows(paths))) for decision, paths in prepared)
+    return decision_metrics(pairs, model.decisions)
 
 
 @torch.inference_mode()
@@ -534,20 +547,22 @@ def score_windows(model, features_by_window):
 
 
 def decide_windows(model, features_by_window):
-    return choose(*score_windows(model, features_by_window))
+    return choose(*score_windows(model, features_by_window), decisions=model.decisions)
 
 
 def decide_segment(model, segment):
-    return decide_windows(model, decoded_windows(segment, model.semantic))
+    return decide_windows(model, decoded_windows(segment, model.semantic, model.appearance))
 
 
 def test_checkpoint(checkpoint, test_logs):
     model, state = load_model(checkpoint)
-    test = read_labels(test_logs, state.get("task", "split"))
+    task = state.get("task", "split")
+    test = read_labels(test_logs, task)
     require_disjoint(state["seen"], identity(test, {}))
-    if state.get("task") == "auto":
-        require_decisions("test", test)
-        return decision_metrics((example.decision, decide_segment(model, example.segment)) for example in test)
+    if task in JOINT_TASKS:
+        require_decisions("test", test, task)
+        pairs = ((example.decision, decide_segment(model, example.segment)) for example in test)
+        return decision_metrics(pairs, model.decisions)
     comparisons = []
     for example in test:
         best, pixel = rank_segment(model, example.segment)
@@ -565,7 +580,7 @@ def predict(checkpoint, segment):
 
 
 def predict_segment(model, task, segment):
-    if task == "auto":
+    if task in JOINT_TASKS:
         return decide_segment(model, segment)
     cut, _ = rank_segment(model, segment)
     return Decision(task, cut)
@@ -617,6 +632,8 @@ def split_action(clip, cut):
 
 
 def edit_action(task, clip, segment, cut, duration_ticks):
+    if task == "drop" and cut is None:
+        return {"type": "timeline.delete", "clip": clip}
     if task not in EDIT_TASKS or not 0 < cut < segment.frames:
         raise ValueError("An edit needs a supported action and an interior frame")
     if task == "split":
@@ -719,6 +736,8 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
         targets, skipped = desktop_targets(timeline, fps, clip_id, scene)
         model, state = load_model(checkpoint)
         task = state.get("task", "split")
+        if task == "assemble" and "timeline.delete" not in capabilities["actions"]:
+            raise ValueError("This desktop build does not advertise clip deletion")
         decisions = []
         for ident, segment, duration in targets:
             decision = predict_segment(model, task, segment)
@@ -727,6 +746,8 @@ def apply_desktop(checkpoint, address, clip_id=None, output=None, export_size=No
             )
             decisions.append({"clip": ident, "decision": asdict(decision), "action": action})
 
+        if scene and all(item["decision"]["task"] == "drop" for item in decisions):
+            raise ValueError("The model would drop every eligible clip. Choose clips explicitly to apply those removals.")
         actions = [item["action"] for item in decisions if item["action"] is not None]
         if close_gaps:
             actions.append({"type": "timeline.close_gaps"})
@@ -783,11 +804,12 @@ def main():
     train_args.add_argument("--vision", choices=("rgb", "dinov2"), default="rgb")
     train_args.add_argument("--task", choices=TASKS, default="split")
     train_args.add_argument("--device", choices=("cpu", "vulkan"), default="cpu",
-                            help="Use hardware Vulkan classifiers with --task auto")
+                            help="Use hardware Vulkan classifiers for Auto or Assemble")
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
-    inspect_args = commands.add_parser("inspect-dataset", help="Check action coverage and source separation for auto training")
+    inspect_args = commands.add_parser("inspect-dataset", help="Check action coverage and source separation")
+    inspect_args.add_argument("--task", choices=JOINT_TASKS, default="auto")
     inspect_args.add_argument("--train", action="append", type=Path, required=True)
     inspect_args.add_argument("--validation", action="append", type=Path, required=True)
     inspect_args.add_argument("--test", action="append", type=Path, required=True)
@@ -811,7 +833,7 @@ def main():
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         elif args.command == "inspect-dataset":
-            result = inspect_dataset(args.train, args.validation, args.test)
+            result = inspect_dataset(args.train, args.validation, args.test, args.task)
         else:
             if args.export_size is not None and args.export is None:
                 raise ValueError("--export-size requires --export")

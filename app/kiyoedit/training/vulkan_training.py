@@ -4,7 +4,7 @@ import struct
 
 import torch
 
-from policy_models import DECISIONS
+from policy_models import EDIT_TASKS
 
 SOFTMAX_SHADER = """
 struct Settings {
@@ -166,9 +166,8 @@ class VulkanTrainer:
         for path in paths:
             inputs, task, cut = torch.load(path, weights_only=True)
             evidence = model.encode(*inputs)
-            kind = DECISIONS.index(task)
             actions.append(torch.cat((evidence.mean(0), evidence.amax(0))))
-            action_labels.append(kind)
+            action_labels.append(model.decisions.index(task))
             candidates = torch.linspace(0, len(evidence) - 1, 7).round().long().unique()
             for index in candidates.tolist():
                 if cut is None or abs(index - (cut - 1)) > 2:
@@ -176,7 +175,7 @@ class VulkanTrainer:
                     boundary_labels.append(0)
             if cut is not None:
                 boundaries.append(evidence[cut - 1])
-                boundary_labels.append(kind)
+                boundary_labels.append(EDIT_TASKS.index(task) + 1)
         shader = self.device.create_shader_module(code=SOFTMAX_SHADER)
         action_features = normalize(actions, model.action_mean, model.action_scale)
         boundary_features = normalize(boundaries, model.boundary_mean, model.boundary_scale)

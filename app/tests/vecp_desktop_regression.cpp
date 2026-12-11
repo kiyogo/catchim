@@ -132,7 +132,7 @@ void run() {
                                              {"at", at}, {"right", std::move(target)}}}}});
     };
     const auto caps = client.request({{"type", "capabilities"}}, true);
-    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.close_gaps"}),
+    require(caps["result"]["actions"] == json::array({"timeline.split", "timeline.trim", "timeline.delete", "timeline.close_gaps"}),
             "incorrect capability discovery");
     const auto observation = [&] { return client.request({{"type", "timeline.inspect"}}); };
     const auto before = observation();
@@ -309,6 +309,34 @@ void run() {
             last["source_in_ticks"] == draggedSourceIn.ticks() &&
             last["duration_ticks"] == timeline->findClip(id)->duration().ticks(),
             "keep annotation differs from the selected clip range");
+
+    const auto durationBeforeDelete = timeline->findClip(id)->duration();
+    const auto deleteThroughVecp = [&] {
+        return client.request({{"type", "actions.apply"}, {"expected_revision", engine.editRevision()},
+                               {"actions", {{{"type", "timeline.delete"}, {"clip", id.str()}}}}});
+    };
+    const auto beforeDelete = engine.saveProjectToJson();
+    const auto bytesBeforeDelete = QFileInfo(recording).size();
+    require(deleteThroughVecp()["result"]["clip"] == id.str() && !timeline->findClip(id),
+            "VECP delete did not remove the clip");
+    require(engine.undo() && engine.saveProjectToJson() == beforeDelete &&
+            QFileInfo(recording).size() == bytesBeforeDelete, "VECP delete did not undo or produced a manual label");
+
+    engine.selectClip(id);
+    pressKey(window, Qt::Key_Delete);
+    require(!timeline->findClip(id), "manual Delete did not remove the selected clip");
+    pressKey(window, Qt::Key_Z, Qt::ControlModifier);
+    require(timeline->findClip(id) && engine.redo() && !timeline->findClip(id), "manual delete history failed");
+    require(captured.seek(bytesBeforeDelete), "could not read delete events");
+    const auto drop = json::parse(captured.readLine().toStdString());
+    const auto undoDrop = json::parse(captured.readLine().toStdString());
+    const auto redoDrop = json::parse(captured.readLine().toStdString());
+    require(captured.atEnd() && drop["schema"] == "kiyoedit.drop/1" && drop["operation"] == "drop" &&
+            drop["clip"] == id.str() && drop["path"] == videoPath.toStdString() &&
+            drop["source_in_ticks"] == draggedSourceIn.ticks() && drop["duration_ticks"] == durationBeforeDelete.ticks() &&
+            undoDrop["event_id"] == drop["event_id"] && undoDrop["operation"] == "undo" &&
+            redoDrop["event_id"] == drop["event_id"] && redoDrop["operation"] == "redo",
+            "drop recording does not describe the removed clip or its history");
 }
 void runBatch() {
     editor::EditorEngine engine;
@@ -352,7 +380,11 @@ void runBatch() {
             "batch accepted duplicate split IDs");
     require(transaction(json::array({split, split}))["error"]["action_index"] == 1,
             "batch accepted an original clip twice");
-    const auto failure = transaction(json::array({split, trim}));
+    const auto deleteMain = json{{"type", "timeline.delete"}, {"clip", a.str()}};
+    const auto deleteLocked = json{{"type", "timeline.delete"}, {"clip", b.str()}};
+    require(transaction(json::array({deleteMain, deleteLocked}))["error"]["action_index"] == 1 && inspect() == before,
+            "batch deleted a locked clip or kept the preceding deletion");
+    const auto failure = transaction(json::array({deleteMain, trim}));
     require(failure["error"]["code"] == "invalid_action" && failure["error"]["action_index"] == 1,
             "runtime failure did not identify the locked action");
     require(inspect() == before && engine.canRedo() && !timeline->findClip(right) &&

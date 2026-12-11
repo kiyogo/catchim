@@ -8,7 +8,9 @@ from cut_policy import (
     Segment, desktop_targets, edit_action, frames_at, fps_ratio, inspect_dataset, read_labels,
     validate_partitions, windows,
 )
-from policy_models import Decision, decision_metrics
+import torch
+
+from policy_models import ASSEMBLY_DECISIONS, Decision, choose, decision_metrics
 from vision import boundary_pairs
 
 
@@ -69,6 +71,18 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual([sample.cut for sample in read_labels([journal])], [10])
         self.assertEqual([sample.cut for sample in read_labels([journal], "trim-start")], [7])
         self.assertEqual([sample.cut for sample in read_labels([journal], "trim-end")], [17])
+
+    def test_drop_is_an_assembly_label_while_legacy_auto_ignores_it(self):
+        drop = {**self.sample, "schema": "kiyoedit.drop/1", "operation": "drop", "event_id": "removed"}
+        undo = {**drop, "operation": "undo"}
+        redo = {**drop, "operation": "redo"}
+        log = self.log("drop", [self.sample, drop, undo, redo])
+        auto, = read_labels([log], "auto")
+        assembly, = read_labels([log], "assemble")
+        self.assertEqual(auto.decision, Decision("split", 10))
+        self.assertEqual(assembly.decision, Decision("drop", None))
+        self.assertEqual(edit_action("drop", "clip", assembly.segment, None, 120_120),
+                         {"type": "timeline.delete", "clip": "clip"})
 
     def test_trim_emits_absolute_source_frames_inside_native_off_grid_clip(self):
         fps = Fraction(30000, 1001)
@@ -138,6 +152,14 @@ class DesktopTargetsTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_drop_has_no_frame_and_counts_as_an_edit_on_keep(self):
+        actual = choose(torch.tensor([0, 0, 0, 0, 1]), torch.tensor([7, 8, 9]), ASSEMBLY_DECISIONS)
+        self.assertEqual(actual, Decision("drop", None))
+        metrics = decision_metrics([(Decision("drop", None), actual), (Decision("keep", None), actual)],
+                                   ASSEMBLY_DECISIONS)
+        self.assertEqual(metrics["correct_action_within_two_frames"], 0.5)
+        self.assertEqual(metrics["false_edit_rate_on_keep"], 1)
+
     def test_metrics_distinguish_wrong_action_from_wrong_frame(self):
         metrics = decision_metrics([
             (Decision("keep", None), Decision("trim-end", 10)),
