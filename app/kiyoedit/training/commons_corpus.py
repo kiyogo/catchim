@@ -227,8 +227,8 @@ def build(manifest, raw, output, seed, download=False):
         staging = Path(temp) / "dataset"
         staging.mkdir()
         all_provenance = []
-        for name, sources in groups.items():
-            all_provenance.extend(build_partition(name, sources, raw.absolute(), staging, output, rng))
+        for name, partition_sources in groups.items():
+            all_provenance.extend(build_partition(name, partition_sources, raw.absolute(), staging, output, rng))
         (staging / "sources.json").write_text(json.dumps({
             "schema": "kiyoedit.commons-sources/1", "sources": sources,
         }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

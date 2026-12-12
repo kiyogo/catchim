@@ -1,10 +1,12 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
-from commons_corpus import PARTITIONS, check_source, read_sources
+from commons_corpus import PARTITIONS, build, check_source, read_sources
 
 
 class CommonsCorpusTests(unittest.TestCase):
@@ -52,3 +54,23 @@ class CommonsCorpusTests(unittest.TestCase):
         self.save_manifest()
         with self.assertRaisesRegex(ValueError, "Creator appears in multiple partitions"):
             read_sources(self.manifest)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is needed to build a corpus")
+    def test_built_catalog_covers_every_source_referenced_by_provenance(self):
+        for source, color in zip(self.sources, ("red", "white", "green", "blue", "black", "yellow"), strict=True):
+            asset = self.root / source["id"]
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i",
+                            f"color={color}:s=32x24:r=24:d=4.5", "-c:v", "libx264", "-threads:v", "1",
+                            "-f", "mp4", str(asset)], check=True)
+            content = asset.read_bytes()
+            source.update(sha1=hashlib.sha1(content).hexdigest(), bytes=len(content))
+        self.save_manifest()
+
+        output = build(self.manifest, self.root, self.root / "corpus", seed=12012)
+        catalog = read_sources(output / "sources.json")
+        self.assertEqual(catalog, read_sources(self.manifest))
+        exported_ids = {source["id"] for group in catalog.values() for source in group}
+        used_ids = set()
+        for line in (output / "provenance.jsonl").read_text(encoding="utf-8").splitlines():
+            used_ids.update(source["id"] for source in json.loads(line)["sources"])
+        self.assertEqual(exported_ids, used_ids)
