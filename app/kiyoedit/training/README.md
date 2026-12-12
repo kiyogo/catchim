@@ -178,6 +178,15 @@ python draft_review.py label --review /path/to/review.json --choice A \
   --reviewer editor-1 --output /path/to/train/label.json
 ```
 
+For a transition comparison, create overlapping clips in Catchim and pass their IDs to `prepare-transition`. Both drafts use the same project and media. VECP applies a hard cut to one draft and the requested Cross Dissolve duration to the other. The duration uses native timeline ticks, with 120,000 ticks per second. The same label and finalize commands work for these reviews.
+
+```sh
+python draft_review.py prepare-transition --catchim /path/to/bin/Catchim \
+  --project /path/to/source.catchim --before outgoing-id --after incoming-id \
+  --dissolve-ticks 66000 --criterion "Continuity across the scene change" \
+  --rights /path/to/rights.json --output-parent /path/to/reviews
+```
+
 Open `A/edited.mp4` and `B/edited.mp4` before labeling. Choose `tie` if both satisfy the criterion equally. The rights file has schema `kiyoedit.draft-rights/1` and a `sources` array. Each entry gives a media `path`, stable original-source `origin` and `license`. Relative paths resolve against the rights file. Training checks project IDs, original-source identifiers and media hashes across splits. Review labels and file hashes stay with the named drafts.
 
 ```sh

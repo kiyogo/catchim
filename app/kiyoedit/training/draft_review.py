@@ -11,7 +11,8 @@ import tempfile
 
 import torch
 
-from edit_project import publish_output, read_brief, render_project
+from cut_policy import DesktopClient
+from edit_project import desktop, observe, publish_output, read_brief, render_project, verify_stage
 
 REVIEW = "kiyoedit.draft-review/1"
 PREFERENCE = "kiyoedit.draft-preference/1"
@@ -99,6 +100,33 @@ def prepare_review(executable, source, alternative, brief, output_parent, criter
         return publish_output(staging, output_parent, prefix="kiyoedit-review-")
 
 
+def prepare_transition_review(executable, source, before, after, duration, output_parent,
+                              criterion, size, rights=None):
+    if not before or not after or before == after or duration <= 0:
+        raise ValueError("Choose two distinct clip IDs and a positive dissolve duration")
+    original = digest(source)
+    with tempfile.TemporaryDirectory(prefix="kiyoedit-transition-review-") as folder:
+        work = Path(folder)
+        cut, dissolve = work / "cut.catchim", work / "dissolve.catchim"
+        with desktop(executable, source, work / "session", source.parent) as socket, DesktopClient(socket) as client:
+            observed = client.request({"type": "transition.inspect", "before": before, "clip": after})
+            if duration > observed["result"]["max_duration_ticks"]:
+                raise ValueError("The review dissolve is longer than the native overlap")
+            revision = observed["revision"]
+            for amount, path in ((0, cut), (duration, dissolve)):
+                receipt = client.request({"type": "actions.apply", "expected_revision": revision, "actions": [
+                    {"type": "transition.set", "before": before, "clip": after, "duration_ticks": amount},
+                ]})
+                revision, timeline = observe(client)
+                if revision != receipt["revision"]:
+                    raise ValueError("The revision changed while preparing a transition draft")
+                verify_stage("transition", receipt["result"], timeline)
+                client.request({"type": "project.save", "expected_revision": revision, "path": str(path)})
+        if digest(source) != original:
+            raise ValueError("The source project changed while preparing the transition drafts")
+        return prepare_review(executable, cut, dissolve, None, output_parent, criterion, size, rights)
+
+
 def load_review(path):
     data = read_json(path)
     if data["schema"] != REVIEW or data["drafts"].keys() != set(CHOICES):
@@ -166,12 +194,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     prepare = sub.add_parser("prepare")
-    prepare.add_argument("--project", required=True, type=Path)
     alternatives = prepare.add_mutually_exclusive_group(required=True)
     alternatives.add_argument("--alternative", type=Path)
     alternatives.add_argument("--brief", type=Path)
-    prepare.add_argument("--criterion", required=True)
-    prepare.add_argument("--rights", type=Path)
+    transition = sub.add_parser("prepare-transition")
+    transition.add_argument("--before", required=True)
+    transition.add_argument("--after", required=True)
+    transition.add_argument("--dissolve-ticks", required=True, type=int)
+    for command in (prepare, transition):
+        command.add_argument("--project", required=True, type=Path)
+        command.add_argument("--criterion", required=True)
+        command.add_argument("--rights", type=Path)
     label = sub.add_parser("label")
     label.add_argument("--review", required=True, type=Path)
     label.add_argument("--choice", required=True, choices=(*CHOICES, "tie"))
@@ -180,7 +213,7 @@ def main():
     finalize = sub.add_parser("finalize")
     finalize.add_argument("--review", required=True, type=Path)
     finalize.add_argument("--choice", required=True, choices=CHOICES)
-    for command in (prepare, finalize):
+    for command in (prepare, transition, finalize):
         command.add_argument("--catchim", required=True, type=Path)
         command.add_argument("--output-parent", required=True, type=Path)
         command.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
@@ -197,6 +230,10 @@ def main():
                                         args.alternative.resolve(strict=True) if args.alternative else None,
                                         read_brief(args.brief.resolve(strict=True)) if args.brief else None,
                                         output, args.criterion, size, args.rights)
+            elif args.command == "prepare-transition":
+                result = prepare_transition_review(executable, args.project.resolve(strict=True),
+                                                   args.before, args.after, args.dissolve_ticks,
+                                                   output, args.criterion, size, args.rights)
             else:
                 result = finalize_review(executable, args.review.resolve(strict=True), args.choice, output, size)
         print(result)
