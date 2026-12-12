@@ -199,6 +199,8 @@ python draft_critic.py select --checkpoint /path/to/critic.pt --review /path/to/
 
 The critic learns preferences for one criterion from bounded windows of rendered video and audio. A manual selection uses `draft_review.py finalize --choice A`. Both commands re-export the chosen timeline at the project canvas size or an explicit `--size`, preserve the editable project and verify the reopened timeline. Evaluation reports reviewer overlap separately from project and source separation.
 
+Pass the same `--feature-cache /path/to/cache` to repeated critic training or evaluation runs to reuse rendered audio and video descriptors. Both commands still verify the review receipts and source partition checks. The cache keys include the rendered videos, reports, feature extraction code and runtime versions. Cache entries contain feature rows only.
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

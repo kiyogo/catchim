@@ -5,7 +5,7 @@ import unittest
 import torch
 
 from cut_policy import require_disjoint
-from draft_critic import identity, metrics, read_preferences
+from draft_critic import FEATURE_ROW, identity, metrics, read_feature_row, read_preferences, write_feature_row
 from draft_review import CHOICES, DRAFT_FILES, REVIEW, digest, label_review, load_review, write_json
 
 
@@ -66,3 +66,16 @@ class DraftReviewTests(unittest.TestCase):
             source.write_bytes(b"modified")
             with self.assertRaisesRegex(ValueError, "Source media changed"):
                 label_review(review, "A", "reviewer-3", root / "bad.json")
+
+    def test_rendered_feature_cache_rejects_damaged_rows(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "row.f32"
+            row = torch.arange(FEATURE_ROW.size // 4, dtype=torch.float32) / 4
+            self.assertIsNone(read_feature_row(path))
+            write_feature_row(path, row)
+            torch.testing.assert_close(read_feature_row(path), row, rtol=0, atol=0)
+            data = path.read_bytes()
+            path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            self.assertIsNone(read_feature_row(path))
+            write_feature_row(path, row)
+            torch.testing.assert_close(read_feature_row(path), row, rtol=0, atol=0)

@@ -8,7 +8,9 @@ import math
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
+import tempfile
 
 import torch
 from torch import nn
@@ -21,6 +23,8 @@ from draft_review import CHOICES, PREFERENCE, digest, finalize_review, load_revi
 CHECKPOINT = "kiyoedit.draft-critic/1"
 REVIEW_FPS = 16
 MAX_WINDOWS = 8
+FEATURE_ROW = struct.Struct("<30f")
+CHECKSUM_BYTES = hashlib.sha256().digest_size
 
 
 @dataclass
@@ -149,11 +153,53 @@ def difference(review_path):
     return left - right
 
 
-def prepare(entries):
+def read_feature_row(path):
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(FEATURE_ROW.size + CHECKSUM_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    payload, checksum = data[:FEATURE_ROW.size], data[FEATURE_ROW.size:]
+    if len(data) != FEATURE_ROW.size + CHECKSUM_BYTES or hashlib.sha256(payload).digest() != checksum:
+        return None
+    values = FEATURE_ROW.unpack(payload)
+    return torch.tensor(values, dtype=torch.float32) if all(map(math.isfinite, values)) else None
+
+
+def write_feature_row(path, row):
+    if row.shape != (FEATURE_ROW.size // 4,) or row.dtype != torch.float32 or not torch.isfinite(row).all():
+        raise ValueError("The critic produced an invalid rendered feature row")
+    payload = FEATURE_ROW.pack(*row.tolist())
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".kiyoedit-features-") as folder:
+        staging = Path(folder) / "row"
+        staging.write_bytes(payload + hashlib.sha256(payload).digest())
+        staging.replace(path)
+
+
+def cached_difference(item, directory, signature):
+    # The review pins both rendered videos and the reports used for sample timing.
+    inputs = [item.review["drafts"][choice][name] for choice in CHOICES
+              for name in ("edited.mp4", "report.json")]
+    key = hashlib.sha256(signature + json.dumps(inputs).encode("ascii")).hexdigest()
+    path = directory / (key + ".f32")
+    row = read_feature_row(path)
+    if row is None:
+        row = difference(item.path)
+        write_feature_row(path, row)
+    return row
+
+
+def prepare(entries, feature_cache=None):
+    if feature_cache is not None:
+        feature_cache.mkdir(parents=True, exist_ok=True)
+        modules = (__file__, vision.__file__, Path(__file__).with_name("cut_policy.py"))
+        versions = [str(torch.__version__), *(digest(Path(path)) for path in modules)]
+        signature = hashlib.sha256(command(["ffmpeg", "-version"]) + json.dumps(versions).encode("ascii")).digest()
     rows = {}
     for item in entries:
         if item.path not in rows:
-            rows[item.path] = difference(item.path)
+            rows[item.path] = (difference(item.path) if feature_cache is None
+                               else cached_difference(item, feature_cache, signature))
     return torch.stack([rows[item.path] for item in entries])
 
 
@@ -168,7 +214,7 @@ def metrics(scores, entries):
             "ties": len(preferences) - len(decisive), "undecided": sum(score == 0. for score, _ in decisive)}
 
 
-def fit(train_paths, validation_paths, output, device, epochs, seed):
+def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cache=None):
     if output.exists() or not output.parent.is_dir() or epochs < 1:
         raise ValueError("Use a fresh checkpoint path and at least one epoch")
     train, criterion = read_preferences(train_paths)
@@ -180,8 +226,8 @@ def fit(train_paths, validation_paths, output, device, epochs, seed):
     decisive = [item for item in train if item.choice != "tie"]
     if len({item.path for item in decisive}) < 2:
         raise ValueError("Train on at least two distinct reviewed edits")
-    train_rows = prepare(decisive)
-    validation_rows = prepare(validation)
+    train_rows = prepare(decisive, feature_cache)
+    validation_rows = prepare(validation, feature_cache)
     # Mirror each vote so the position used to present an edit cannot enter the fit.
     scale = train_rows.square().mean(0).sqrt().clamp_min(.01)
     rows = torch.cat((train_rows, -train_rows)) / scale
@@ -237,13 +283,13 @@ def load_critic(path):
     return state
 
 
-def evaluate(path, inputs):
+def evaluate(path, inputs, feature_cache=None):
     state = load_critic(path)
     entries, criterion = read_preferences(inputs)
     if criterion != state["criterion"]:
         raise ValueError("Evaluation criterion differs from the checkpoint")
     require_disjoint(state["seen"], identity(entries))
-    rows = prepare(entries)
+    rows = prepare(entries, feature_cache)
     scores = rows / state["scale"] @ state["weights"]
     return {"criterion": criterion, "learned": metrics(scores, entries),
             "lower_peak_motion": metrics(-rows[:, 1], entries),
@@ -279,6 +325,9 @@ def main():
     test = sub.add_parser("evaluate")
     test.add_argument("--checkpoint", required=True, type=Path)
     test.add_argument("--test", required=True, type=Path, action="append")
+    for subcommand in (train, test):
+        subcommand.add_argument("--feature-cache", type=Path, metavar="DIRECTORY",
+                                help="Reuse verified rendered audiovisual feature rows from this directory")
     finish = sub.add_parser("select")
     finish.add_argument("--checkpoint", required=True, type=Path)
     finish.add_argument("--catchim", required=True, type=Path)
@@ -288,9 +337,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "train":
-            result = fit(args.train, args.validation, args.output, args.device, args.epochs, args.seed)
+            result = fit(args.train, args.validation, args.output, args.device, args.epochs, args.seed, args.feature_cache)
         elif args.command == "evaluate":
-            result = evaluate(args.checkpoint, args.test)
+            result = evaluate(args.checkpoint, args.test, args.feature_cache)
         else:
             result = str(select(args.checkpoint.resolve(strict=True), args.catchim.resolve(strict=True),
                                 args.review.resolve(strict=True), args.output_parent.resolve(strict=True),
