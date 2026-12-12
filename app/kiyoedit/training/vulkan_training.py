@@ -20,6 +20,7 @@ struct Settings {
 @group(0) @binding(3) var<storage, read_write> weights: array<f32>;
 @group(0) @binding(4) var<storage, read_write> logits: array<f32>;
 @group(0) @binding(5) var<storage, read_write> residuals: array<f32>;
+@group(0) @binding(6) var<storage, read> row_weights: array<f32>;
 
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -50,7 +51,7 @@ fn differentiate(@builtin(global_invocation_id) gid: vec3<u32>) {
         total += exp(logits[position + kind] - maximum);
     }
     let gold = select(0.0, 1.0, i % config.classes == labels[row]);
-    residuals[i] = exp(logits[i] - maximum) / total - gold;
+    residuals[i] = (exp(logits[i] - maximum) / total - gold) * row_weights[row];
 }
 
 @compute @workgroup_size(64)
@@ -85,13 +86,20 @@ def hardware_device():
 
 
 class SoftmaxTraining:
-    def __init__(self, wgpu, device, shader, features, labels, layer, rate):
+    def __init__(self, wgpu, device, shader, features, labels, layer, rate, class_weights=None):
         observations = torch.cat((features, torch.ones((len(features), 1))), dim=1).contiguous()
         self.rows, self.width = observations.shape
         self.classes = layer.out_features
         self.device = device
         self.layer = layer
         self.labels = torch.tensor(labels, dtype=torch.long)
+        self.class_weights = class_weights
+        row_weights = torch.ones(self.rows, dtype=torch.float32)
+        if class_weights is not None:
+            row_weights = class_weights[self.labels]
+            # The weight update divides by rows. This gives the weighted mean
+            # used by cross_entropy, whose denominator is the sum of row weights.
+            row_weights = row_weights / row_weights.mean()
         self.buffers = [
             device.create_buffer_with_data(data=struct.pack("<IIIf", self.rows, self.width, self.classes, rate),
                                            usage=wgpu.BufferUsage.UNIFORM),
@@ -102,10 +110,11 @@ class SoftmaxTraining:
             device.create_buffer(size=self.rows * self.classes * 4,
                                  usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC),
             device.create_buffer(size=self.rows * self.classes * 4, usage=wgpu.BufferUsage.STORAGE),
+            device.create_buffer_with_data(data=row_weights.numpy(), usage=wgpu.BufferUsage.STORAGE),
         ]
         self.passes = [
             self.create_pass(shader, "predict", [0, 1, 3, 4], self.rows * self.classes),
-            self.create_pass(shader, "differentiate", [0, 2, 4, 5], self.rows * self.classes),
+            self.create_pass(shader, "differentiate", [0, 2, 4, 5, 6], self.rows * self.classes),
             self.create_pass(shader, "train_weights", [0, 1, 3, 5], self.width * self.classes),
         ]
 
@@ -129,7 +138,8 @@ class SoftmaxTraining:
         weights = torch.frombuffer(bytearray(self.device.queue.read_buffer(self.buffers[3])), dtype=torch.float32)
         weights = weights.reshape(self.classes, self.width)
         scores = torch.frombuffer(bytearray(self.device.queue.read_buffer(self.buffers[4])), dtype=torch.float32)
-        loss = torch.nn.functional.cross_entropy(scores.reshape(self.rows, self.classes), self.labels)
+        loss = torch.nn.functional.cross_entropy(scores.reshape(self.rows, self.classes), self.labels,
+                                                  weight=self.class_weights)
         if not torch.isfinite(weights).all() or not torch.isfinite(loss):
             raise RuntimeError("Vulkan training produced non-finite weights or loss")
         with torch.no_grad():
@@ -150,17 +160,17 @@ def normalize(features, center, scale):
 
 
 class VulkanTrainer:
-    def __init__(self, model, paths):
+    def __init__(self, model, paths, action_weights=None):
         self.wgpu, self.device, self.adapter = hardware_device()
         self.heads = []
         try:
-            self.fit_features(model, paths)
+            self.fit_features(model, paths, action_weights)
         except BaseException:
             self.close()
             raise
 
     @torch.no_grad()
-    def fit_features(self, model, paths):
+    def fit_features(self, model, paths, action_weights):
         actions, action_labels = [], []
         boundaries, boundary_labels = [], []
         for path in paths:
@@ -180,7 +190,8 @@ class VulkanTrainer:
         action_features = normalize(actions, model.action_mean, model.action_scale)
         boundary_features = normalize(boundaries, model.boundary_mean, model.boundary_scale)
         self.heads.append(SoftmaxTraining(self.wgpu, self.device, shader,
-                                         action_features, action_labels, model.action, rate=0.02))
+                                         action_features, action_labels, model.action, rate=0.02,
+                                         class_weights=action_weights))
         self.heads.append(SoftmaxTraining(self.wgpu, self.device, shader,
                                          boundary_features, boundary_labels, model.boundary, rate=0.04))
 

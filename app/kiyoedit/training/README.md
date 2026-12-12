@@ -211,6 +211,8 @@ KIYOEDIT_TEST_VULKAN=1 ~/.venvs/kiyoedit/bin/python -m unittest -v test_vulkan_t
   --train /path/to/train.jsonl --validation /path/to/validation.jsonl --output /new/path/gpu-action-policy.pt
 ```
 
+Add `--balance-actions` to give each recorded action equal total weight in the Vulkan action loss. Weights come from the training partition. Every example still contributes to training, and the boundary loss uses its original weights. Compare validation confusion matrices, including Drop recall and false edits on Keep, before choosing a checkpoint for final evaluation.
+
 ## Build a benchmark from Commons footage
 
 `commons_corpus.py` accepts a source manifest with a `kiyoedit.commons-sources/1` schema and a `sources` array. Each entry has `id`, `title`, `author`, `page`, `download`, `license`, `license_url`, `sha1`, `bytes`, `seconds` and `partition`. Use Commons file pages with CC BY 4.0 or CC0 and the checksums published by Commons. Assign a creator to one partition and provide at least two sources per partition in pairs. With `--download`, the tool fetches missing footage directly from Wikimedia and checks its published size and digest. Existing raw files use the manifest ID as their filename.

@@ -362,20 +362,26 @@ def evaluate(model, paths):
     return measure(comparisons)
 
 
-def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split", device="cpu"):
+def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="split", device="cpu",
+          balance_actions=False):
     if output.exists():
         raise ValueError("Checkpoint path already exists")
     if device not in ("cpu", "vulkan") or (device == "vulkan" and task not in JOINT_TASKS):
         raise ValueError("Vulkan training requires --task auto or --task assemble")
+    if balance_actions and device != "vulkan":
+        raise ValueError("--balance-actions requires --device vulkan")
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     generator = torch.Generator().manual_seed(seed)
     training, validation = read_labels(train_logs, task), read_labels(valid_logs, task)
     seen = validate_partitions(training, validation)
     joint = task in JOINT_TASKS
+    action_weights = None
     if joint:
-        require_decisions("train", training, task)
+        counts = require_decisions("train", training, task)
         require_decisions("validation", validation, task)
+        if balance_actions:
+            action_weights = torch.tensor([1 / counts[kind] for kind in action_vocabulary(task)])
     if device == "vulkan":
         schema, model = FEATURE_CHECKPOINT, FeaturePolicy(semantic, action_vocabulary(task))
     elif joint:
@@ -395,7 +401,7 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
         if device == "vulkan":
             from vulkan_training import VulkanTrainer
 
-            trainer = VulkanTrainer(model, train_paths)
+            trainer = VulkanTrainer(model, train_paths, action_weights)
             resources.callback(trainer.close)
             training_device = {"backend": "Vulkan", "name": trainer.adapter["device"],
                                "driver": trainer.adapter["description"]}
@@ -421,6 +427,8 @@ def train(train_logs, valid_logs, output, epochs, seed, semantic=False, task="sp
                         "weights": {key: value.clone() for key, value in model.state_dict().items()},
                         "epoch": epoch + 1, "initial_validation": initial, "validation": metrics,
                         "train_clips": len(train_paths), "seed": seed, "seen": seen, "device": training_device}
+                if balance_actions:
+                    best["action_loss"] = "inverse_class_frequency"
     save_checkpoint(output, best)
     return {key: value for key, value in best.items() if key not in {"weights", "seen"}}
 
@@ -845,6 +853,8 @@ def main():
     train_args.add_argument("--task", choices=TASKS, default="split")
     train_args.add_argument("--device", choices=("cpu", "vulkan"), default="cpu",
                             help="Use hardware Vulkan classifiers for Auto or Assemble")
+    train_args.add_argument("--balance-actions", action="store_true",
+                            help="Weight Vulkan action loss by inverse training class frequency")
     evaluate_args = commands.add_parser("evaluate")
     evaluate_args.add_argument("--checkpoint", type=Path, required=True)
     evaluate_args.add_argument("--test", action="append", type=Path, required=True)
@@ -869,7 +879,8 @@ def main():
             if args.epochs < 1:
                 raise ValueError("--epochs must be positive")
             result = train(args.train, args.validation, args.output, args.epochs, args.seed,
-                           semantic=args.vision == "dinov2", task=args.task, device=args.device)
+                           semantic=args.vision == "dinov2", task=args.task, device=args.device,
+                           balance_actions=args.balance_actions)
         elif args.command == "evaluate":
             result = test_checkpoint(args.checkpoint, args.test)
         elif args.command == "inspect-dataset":
