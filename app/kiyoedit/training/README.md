@@ -127,6 +127,8 @@ Start Catchim with `--vecp-record /new/path/transitions.jsonl`. Prepare a pair o
 
 The model learns cut versus dissolve from aligned video and audio during the overlap, including descriptors from frozen DINOv2. A regularized regressor estimates dissolve duration from positive examples. Use distinct source footage and projects across splits. Evaluation reports balanced accuracy, false dissolves, and timing error alongside always-cut and fixed-dissolve baselines.
 
+Pass `--max-validation-false-dissolves COUNT` to calibrate a conservative threshold from labeled hard cuts in the validation partition. The threshold is stored with the selected weights and used for test evaluation and native edits. The count is a validation target. Use separately held-out footage to measure false dissolves on new projects.
+
 ## Edit a saved Catchim project
 
 Run any combination of the trained policies in a private native Catchim session on Linux with FFmpeg, FFprobe, and the training environment installed.

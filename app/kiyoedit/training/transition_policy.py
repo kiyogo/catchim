@@ -99,15 +99,31 @@ def prepare(samples):
     return torch.stack([features(item, describe_window) for item in samples])
 
 
+@torch.no_grad()
+def estimate(layer, state, rows, samples):
+    rows = (rows - state["center"]) / state["scale"]
+    logits = layer(rows)
+    margins = logits[:, 1] - logits[:, 0]
+    seconds = (rows - state["duration_center"]) @ state["duration_weights"] + state["duration_bias"]
+    if not torch.isfinite(margins).all() or not torch.isfinite(seconds).all():
+        raise ValueError("Transition policy generated a non-finite estimate")
+    limits = torch.tensor([item.maximum for item in samples])
+    minimums = torch.tensor([ceil(2 * TICKS / item.windows[0].fps) for item in samples])
+    durations = (seconds * TICKS).round().maximum(minimums).minimum(limits).to(torch.long)
+    return margins, durations
+
+
 def predict(layer, state, rows, samples):
-    with torch.no_grad():
-        rows = (rows - state["center"]) / state["scale"]
-        dissolve = layer(rows).argmax(1).bool()
-        seconds = (rows - state["duration_center"]) @ state["duration_weights"] + state["duration_bias"]
-        limits = torch.tensor([item.maximum for item in samples])
-        minimums = torch.tensor([ceil(2 * TICKS / item.windows[0].fps) for item in samples])
-        duration = (seconds * TICKS).round().maximum(minimums).minimum(limits).to(torch.long)
-        return torch.where(dissolve, duration, 0)
+    margins, durations = estimate(layer, state, rows, samples)
+    return torch.where(margins > state.get("dissolve_margin", 0.), durations, 0)
+
+
+def validation_margin(margins, samples, max_false_dissolves):
+    cuts = torch.tensor([item.duration == 0 for item in samples])
+    false_margins = margins[cuts & (margins > 0)]
+    suppress = false_margins.numel() - max_false_dissolves
+    # Scores equal to the threshold also stay cuts, including tied scores.
+    return float(false_margins.kthvalue(suppress).values) if suppress > 0 else 0.
 
 
 def metrics(predicted, samples):
@@ -122,9 +138,11 @@ def metrics(predicted, samples):
             "mean_duration_error_ms": float((predicted - labels).abs().float().mean()) * 1000 / TICKS}
 
 
-def train(train_paths, valid_paths, output, device, epochs, seed):
+def train(train_paths, valid_paths, output, device, epochs, seed, max_false_dissolves=None):
     if output.exists() or not output.parent.is_dir() or epochs < 1:
         raise ValueError("Use a new checkpoint path and at least one training epoch")
+    if max_false_dissolves is not None and max_false_dissolves < 0:
+        raise ValueError("--max-validation-false-dissolves must be nonnegative")
     training, validation = read_transitions(train_paths), read_transitions(valid_paths)
     hashes = {}
     trained, validated = identity(training, hashes), identity(validation, hashes)
@@ -169,18 +187,27 @@ def train(train_paths, valid_paths, output, device, epochs, seed):
                 optimizer.step()
                 return float(loss.detach())
 
-        best, score = None, (-1., 0.)
+        best = None
         for epoch in range(1, epochs + 1):
             loss = step()
-            report = metrics(predict(layer, state, valid_rows, validation), validation)
-            print(json.dumps({"epoch": epoch, "loss": loss, "validation": report}), flush=True)
+            margins, durations = estimate(layer, state, valid_rows, validation)
+            calibrated = {}
+            if max_false_dissolves is not None:
+                calibrated["dissolve_margin"] = validation_margin(margins, validation, max_false_dissolves)
+                calibrated["max_validation_false_dissolves"] = max_false_dissolves
+            prediction = torch.where(margins > calibrated.get("dissolve_margin", 0.), durations, 0)
+            report = metrics(prediction, validation)
+            print(json.dumps({"epoch": epoch, "loss": loss, "validation": report, **calibrated}), flush=True)
             candidate = (report["balanced_accuracy"], -report["mean_duration_error_ms"])
-            if candidate > score:
+            if max_false_dissolves is not None:
+                candidate = (candidate[0], -report["false_dissolves"], candidate[1])
+            if best is None or candidate > score:
                 score = candidate
-                best = {**state, "weights": {key: value.clone() for key, value in layer.state_dict().items()},
+                best = {**state, **calibrated, "weights": {key: value.clone() for key, value in layer.state_dict().items()},
                         "epoch": epoch, "device": hardware, "validation": report}
     save_checkpoint(output, best)
-    return {"training_pairs": len(training), "validation": best["validation"], "device": hardware, "epoch": best["epoch"]}
+    return {"training_pairs": len(training), "validation": best["validation"], "device": hardware,
+            "epoch": best["epoch"], **{key: best[key] for key in calibrated}}
 
 
 def load_policy(path):
@@ -253,12 +280,15 @@ def main():
     training.add_argument("--device", choices=("cpu", "vulkan"), default="cpu")
     training.add_argument("--epochs", type=int, default=16)
     training.add_argument("--seed", type=int, default=2026)
+    training.add_argument("--max-validation-false-dissolves", type=int, metavar="COUNT",
+                          help="Fit a conservative dissolve threshold with at most COUNT false dissolves on validation")
     testing = sub.add_parser("evaluate")
     testing.add_argument("--checkpoint", type=Path, required=True)
     testing.add_argument("--test", type=Path, action="append", required=True)
     args = parser.parse_args()
     try:
-        result = (train(args.train, args.validation, args.output, args.device, args.epochs, args.seed)
+        result = (train(args.train, args.validation, args.output, args.device, args.epochs, args.seed,
+                        max_false_dissolves=args.max_validation_false_dissolves)
                   if args.command == "train" else evaluate(args.checkpoint, args.test))
         print(json.dumps(result))
     except (KeyError, ValueError, OSError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
