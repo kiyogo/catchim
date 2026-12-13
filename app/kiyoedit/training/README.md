@@ -201,6 +201,17 @@ The critic learns preferences for one criterion from bounded windows of rendered
 
 Pass the same `--feature-cache /path/to/cache` to repeated critic training or evaluation runs to reuse rendered audio and video descriptors. Both commands still verify the review receipts and source partition checks. The cache keys include the rendered videos, reports, feature extraction code and runtime versions. Cache entries contain feature rows only.
 
+Use `draft_critic.py train --zero-init` to start both linear preference scores at zero when comparing runs across seeds or hardware. The training labels still drive the weight updates. The chosen checkpoint records the initialization mode.
+
+To train on the same audiovisual inputs on different machines, export a feature table from the intended inference environment. Copy the table along with the checked review artifacts and pass `--feature-table` to training. The trainer still validates the dataset split and requires the exact video and render report hashes for each row.
+
+```sh
+python draft_critic.py export-features --labels /path/to/train --labels /path/to/validation \
+  --output /new/path/draft-features.pt
+python draft_critic.py train --device vulkan --zero-init --train /path/to/train \
+  --validation /path/to/validation --feature-table /path/to/draft-features.pt --output /new/path/critic.pt
+```
+
 ## Add pretrained visual context
 
 Install Transformers and train with `--vision dinov2` to add a frozen 22M-parameter visual encoder to the self-trained policy.

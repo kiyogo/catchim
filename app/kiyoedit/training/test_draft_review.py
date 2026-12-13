@@ -1,11 +1,16 @@
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 import torch
 
-from cut_policy import require_disjoint
-from draft_critic import FEATURE_ROW, identity, metrics, read_feature_row, read_preferences, write_feature_row
+import vision
+from cut_policy import require_disjoint, save_checkpoint
+from draft_critic import (
+    FEATURE_ROW, FEATURE_TABLE, feature_input, feature_layout, identity, load_features, metrics,
+    prepare, read_feature_row, read_preferences, write_feature_row,
+)
 from draft_review import CHOICES, DRAFT_FILES, REVIEW, digest, label_review, load_review, write_json
 
 
@@ -79,3 +84,24 @@ class DraftReviewTests(unittest.TestCase):
             self.assertIsNone(read_feature_row(path))
             write_feature_row(path, row)
             torch.testing.assert_close(read_feature_row(path), row, rtol=0, atol=0)
+
+    def test_feature_table_requires_the_pinned_renders(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            review, _ = self.review(root / "review", b"original", "source-a", "project-a")
+            label = label_review(review, "A", "reviewer", root / "label.json")
+            entries, _ = read_preferences([label])
+            row = torch.arange(FEATURE_ROW.size // 4, dtype=torch.float32)
+            key = hashlib.sha256(feature_input(entries[0])).hexdigest()
+            table = root / "features.pt"
+            state = {"schema": FEATURE_TABLE, "vision": vision.NAME, "layout": feature_layout(),
+                     "rows": {key: row}}
+            save_checkpoint(table, state)
+            loaded = load_features(table)
+            torch.testing.assert_close(prepare(entries, feature_table=loaded), row[None, :], rtol=0, atol=0)
+            with self.assertRaisesRegex(ValueError, "missing the pinned renders"):
+                prepare(entries, feature_table={})
+            wrong = root / "wrong-layout.pt"
+            save_checkpoint(wrong, {**state, "layout": "incompatible"})
+            with self.assertRaisesRegex(ValueError, "different rendered-feature extractor"):
+                load_features(wrong)

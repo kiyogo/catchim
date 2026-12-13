@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
+from inspect import getsource
 import math
 import hashlib
 import json
@@ -21,6 +22,7 @@ from cut_policy import command, input_args, require_disjoint, save_checkpoint
 from draft_review import CHOICES, PREFERENCE, digest, finalize_review, load_review, read_json
 
 CHECKPOINT = "kiyoedit.draft-critic/1"
+FEATURE_TABLE = "kiyoedit.draft-feature-table/1"
 REVIEW_FPS = 16
 MAX_WINDOWS = 8
 FEATURE_ROW = struct.Struct("<30f")
@@ -166,8 +168,13 @@ def read_feature_row(path):
     return torch.tensor(values, dtype=torch.float32) if all(map(math.isfinite, values)) else None
 
 
+def valid_feature_row(row):
+    return (isinstance(row, torch.Tensor) and row.shape == (FEATURE_ROW.size // 4,) and row.dtype == torch.float32
+            and bool(torch.isfinite(row).all()))
+
+
 def write_feature_row(path, row):
-    if row.shape != (FEATURE_ROW.size // 4,) or row.dtype != torch.float32 or not torch.isfinite(row).all():
+    if not valid_feature_row(row):
         raise ValueError("The critic produced an invalid rendered feature row")
     payload = FEATURE_ROW.pack(*row.tolist())
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".kiyoedit-features-") as folder:
@@ -176,11 +183,21 @@ def write_feature_row(path, row):
         staging.replace(path)
 
 
-def cached_difference(item, directory, signature):
-    # The review pins both rendered videos and the reports used for sample timing.
+def feature_input(item):
     inputs = [item.review["drafts"][choice][name] for choice in CHOICES
               for name in ("edited.mp4", "report.json")]
-    key = hashlib.sha256(signature + json.dumps(inputs).encode("ascii")).hexdigest()
+    return json.dumps(inputs).encode("ascii")
+
+
+def feature_layout():
+    functions = (video_info, sample_centers, input_args, read_window, window_features, describe, difference)
+    definition = [REVIEW_FPS, MAX_WINDOWS, CHOICES, digest(Path(vision.__file__)),
+                  *(getsource(function) for function in functions)]
+    return hashlib.sha256(json.dumps(definition).encode("utf-8")).hexdigest()
+
+
+def cached_difference(item, directory, signature):
+    key = hashlib.sha256(signature + feature_input(item)).hexdigest()
     path = directory / (key + ".f32")
     row = read_feature_row(path)
     if row is None:
@@ -189,7 +206,7 @@ def cached_difference(item, directory, signature):
     return row
 
 
-def prepare(entries, feature_cache=None):
+def prepare(entries, feature_cache=None, feature_table=None):
     if feature_cache is not None:
         feature_cache.mkdir(parents=True, exist_ok=True)
         modules = (__file__, vision.__file__, Path(__file__).with_name("cut_policy.py"))
@@ -198,9 +215,43 @@ def prepare(entries, feature_cache=None):
     rows = {}
     for item in entries:
         if item.path not in rows:
-            rows[item.path] = (difference(item.path) if feature_cache is None
-                               else cached_difference(item, feature_cache, signature))
+            if feature_table is not None:
+                key = hashlib.sha256(feature_input(item)).hexdigest()
+                if key not in feature_table:
+                    raise ValueError(f"The feature table is missing the pinned renders for {item.path}")
+                rows[item.path] = feature_table[key]
+            elif feature_cache is not None:
+                rows[item.path] = cached_difference(item, feature_cache, signature)
+            else:
+                rows[item.path] = difference(item.path)
     return torch.stack([rows[item.path] for item in entries])
+
+
+def export_features(labels, output, feature_cache=None):
+    if output.exists() or not output.parent.is_dir():
+        raise ValueError("Use a fresh feature table path in an existing directory")
+    entries, _ = read_preferences(labels)
+    rows = prepare(entries, feature_cache)
+    records = {hashlib.sha256(feature_input(item)).hexdigest(): row.clone()
+               for item, row in zip(entries, rows, strict=True)}
+    if not all(map(valid_feature_row, records.values())):
+        raise ValueError("The critic produced invalid rendered features")
+    provenance = {"ffmpeg": command(["ffmpeg", "-version"]).decode(errors="replace").splitlines()[0],
+                  "torch": str(torch.__version__)}
+    save_checkpoint(output, {"schema": FEATURE_TABLE, "vision": vision.NAME, "layout": feature_layout(),
+                             "provenance": provenance, "rows": records})
+    return {"rows": len(records), "output": str(output), "provenance": provenance}
+
+
+def load_features(path):
+    state = torch.load(path, weights_only=True, map_location="cpu")
+    if (state["schema"] != FEATURE_TABLE or state["vision"] != vision.NAME
+            or state["layout"] != feature_layout()):
+        raise ValueError("The feature table uses a different rendered-feature extractor")
+    rows = state["rows"]
+    if not isinstance(rows, dict) or not all(map(valid_feature_row, rows.values())):
+        raise ValueError("The feature table contains invalid rendered features")
+    return rows
 
 
 def metrics(scores, entries):
@@ -214,7 +265,8 @@ def metrics(scores, entries):
             "ties": len(preferences) - len(decisive), "undecided": sum(score == 0. for score, _ in decisive)}
 
 
-def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cache=None):
+def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cache=None, *,
+        zero_init=False, feature_table=None):
     if output.exists() or not output.parent.is_dir() or epochs < 1:
         raise ValueError("Use a fresh checkpoint path and at least one epoch")
     train, criterion = read_preferences(train_paths)
@@ -226,8 +278,8 @@ def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cac
     decisive = [item for item in train if item.choice != "tie"]
     if len({item.path for item in decisive}) < 2:
         raise ValueError("Train on at least two distinct reviewed edits")
-    train_rows = prepare(decisive, feature_cache)
-    validation_rows = prepare(validation, feature_cache)
+    train_rows = prepare(decisive, feature_cache, feature_table)
+    validation_rows = prepare(validation, feature_cache, feature_table)
     # Mirror each vote so the position used to present an edit cannot enter the fit.
     scale = train_rows.square().mean(0).sqrt().clamp_min(.01)
     rows = torch.cat((train_rows, -train_rows)) / scale
@@ -235,6 +287,10 @@ def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cac
     targets = torch.cat((choices, 1 - choices))
     torch.manual_seed(seed)
     layer = nn.Linear(rows.size(1), 2)
+    if zero_init:
+        with torch.no_grad():
+            layer.weight.zero_()
+            layer.bias.zero_()
     seen_reviewers = sorted({item.reviewer for item in train + validation})
     with ExitStack() as resources:
         if device == "vulkan":
@@ -271,9 +327,14 @@ def fit(train_paths, validation_paths, output, device, epochs, seed, feature_cac
                         "scale": scale, "device": hardware, "epoch": epoch, "validation": report,
                         "seen": {key: sorted(set(first[key]) | set(second[key])) for key in first},
                         "seen_reviewers": seen_reviewers}
+    if zero_init:
+        best["initialization"] = "zero"
     save_checkpoint(output, best)
-    return {"training_votes": len(train), "training_decisive": len(decisive),
-            "validation": best["validation"], "device": hardware, "epoch": best["epoch"]}
+    result = {"training_votes": len(train), "training_decisive": len(decisive),
+              "validation": best["validation"], "device": hardware, "epoch": best["epoch"]}
+    if zero_init:
+        result["initialization"] = best["initialization"]
+    return result
 
 
 def load_critic(path):
@@ -283,13 +344,13 @@ def load_critic(path):
     return state
 
 
-def evaluate(path, inputs, feature_cache=None):
+def evaluate(path, inputs, feature_cache=None, feature_table=None):
     state = load_critic(path)
     entries, criterion = read_preferences(inputs)
     if criterion != state["criterion"]:
         raise ValueError("Evaluation criterion differs from the checkpoint")
     require_disjoint(state["seen"], identity(entries))
-    rows = prepare(entries, feature_cache)
+    rows = prepare(entries, feature_cache, feature_table)
     scores = rows / state["scale"] @ state["weights"]
     return {"criterion": criterion, "learned": metrics(scores, entries),
             "lower_peak_motion": metrics(-rows[:, 1], entries),
@@ -322,12 +383,21 @@ def main():
     train.add_argument("--device", choices=("cpu", "vulkan"), default="cpu")
     train.add_argument("--epochs", type=int, default=14)
     train.add_argument("--seed", type=int, default=2026)
+    train.add_argument("--zero-init", action="store_true",
+                       help="Start both linear preference scores at zero")
     test = sub.add_parser("evaluate")
     test.add_argument("--checkpoint", required=True, type=Path)
     test.add_argument("--test", required=True, type=Path, action="append")
     for subcommand in (train, test):
-        subcommand.add_argument("--feature-cache", type=Path, metavar="DIRECTORY",
-                                help="Reuse verified rendered audiovisual feature rows from this directory")
+        features = subcommand.add_mutually_exclusive_group()
+        features.add_argument("--feature-cache", type=Path, metavar="DIRECTORY",
+                              help="Reuse verified rendered audiovisual feature rows from this directory")
+        features.add_argument("--feature-table", type=Path, metavar="FILE",
+                              help="Use an exported table of matching rendered features")
+    export = sub.add_parser("export-features")
+    export.add_argument("--labels", type=Path, required=True, action="append")
+    export.add_argument("--output", type=Path, required=True)
+    export.add_argument("--feature-cache", type=Path)
     finish = sub.add_parser("select")
     finish.add_argument("--checkpoint", required=True, type=Path)
     finish.add_argument("--catchim", required=True, type=Path)
@@ -337,9 +407,14 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "train":
-            result = fit(args.train, args.validation, args.output, args.device, args.epochs, args.seed, args.feature_cache)
+            rows = load_features(args.feature_table) if args.feature_table is not None else None
+            result = fit(args.train, args.validation, args.output, args.device, args.epochs, args.seed,
+                         args.feature_cache, zero_init=args.zero_init, feature_table=rows)
         elif args.command == "evaluate":
-            result = evaluate(args.checkpoint, args.test, args.feature_cache)
+            rows = load_features(args.feature_table) if args.feature_table is not None else None
+            result = evaluate(args.checkpoint, args.test, args.feature_cache, rows)
+        elif args.command == "export-features":
+            result = export_features(args.labels, args.output, args.feature_cache)
         else:
             result = str(select(args.checkpoint.resolve(strict=True), args.catchim.resolve(strict=True),
                                 args.review.resolve(strict=True), args.output_parent.resolve(strict=True),
